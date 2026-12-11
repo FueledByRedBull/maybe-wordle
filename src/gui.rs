@@ -2,6 +2,7 @@ mod diagnostics;
 mod formal;
 mod play;
 mod policy;
+mod theme;
 #[cfg(test)]
 use play::{candidate_csv, matching_candidates, show_candidate_browser, show_game_board};
 
@@ -22,7 +23,7 @@ use std::{
 
 use anyhow::{Context, Result};
 use chrono::NaiveDate;
-use eframe::egui::{self, Color32, RichText};
+use eframe::egui::{self, Color32};
 
 use crate::{
     SOLVER_THREAD_STACK_BYTES,
@@ -60,6 +61,7 @@ pub fn run_gui(root: PathBuf) -> Result<()> {
         "Maybe Wordle",
         native_options,
         Box::new(move |cc| {
+            theme::install_fonts_once(&cc.egui_ctx);
             Ok(Box::new(MaybeWordleApp::load_or_setup(
                 paths,
                 Some(cc.egui_ctx.clone()),
@@ -88,9 +90,9 @@ enum GuiStatus {
 impl GuiStatus {
     fn color(&self) -> Color32 {
         if self.is_error() {
-            Color32::from_rgb(150, 45, 45)
+            theme::DANGER
         } else {
-            Color32::from_rgb(92, 72, 54)
+            theme::NOTICE_INK
         }
     }
     fn message(&self) -> &str {
@@ -248,6 +250,9 @@ struct WordleGuiApp {
     suggestion_sort: SuggestionSort,
     suggestion_sort_descending: bool,
     selected_suggestion: Option<String>,
+    show_search_options: bool,
+    show_move_inspector: bool,
+    show_candidates: bool,
     request_sender: Option<LatestWorkerDispatcher>,
     response_receiver: Receiver<WorkerResponse>,
     repaint_ctx: Option<egui::Context>,
@@ -331,6 +336,9 @@ impl WordleGuiApp {
             suggestion_sort: SuggestionSort::Rank,
             suggestion_sort_descending: false,
             selected_suggestion: None,
+            show_search_options: false,
+            show_move_inspector: false,
+            show_candidates: false,
             request_sender: None,
             response_receiver: mpsc::channel().1,
             repaint_ctx,
@@ -452,17 +460,7 @@ impl eframe::App for WordleGuiApp {
         apply_workspace_visuals(ui);
         self.drain_worker_responses();
         self.drain_formal_load();
-        if !ctx.egui_wants_keyboard_input()
-            && ctx.input_mut(|input| input.consume_key(egui::Modifiers::CTRL, egui::Key::Z))
-        {
-            self.observations.pop();
-            self.schedule_recompute();
-        }
-        if !ctx.egui_wants_keyboard_input()
-            && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
-        {
-            self.apply_board_action(BoardAction::Reset);
-        }
+        self.handle_global_shortcuts(&ctx);
         if self.computing || self.formal_receiver.is_some() {
             let poll_interval = if self.repaint_ctx.is_some() {
                 Duration::from_millis(250)
@@ -471,119 +469,289 @@ impl eframe::App for WordleGuiApp {
             };
             ctx.request_repaint_after(poll_interval);
         }
+
+        egui::Panel::top("workspace-header")
+            .frame(
+                egui::Frame::default()
+                    .fill(theme::HEADER_BG)
+                    .inner_margin(egui::Margin::symmetric(20, 10))
+                    .stroke(egui::Stroke::new(1.0, theme::HEADER_DIVIDER)),
+            )
+            .show(ui, |ui| {
+                self.show_header_bar(ui);
+            });
+
+        let compact = is_compact_layout(ui.available_width());
+        let panel_margin = if compact { 14.0 } else { 20.0 };
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::default()
-                    .fill(Color32::from_rgb(246, 240, 232))
-                    .inner_margin(24.0),
+                    .fill(theme::CANVAS_BG)
+                    .inner_margin(panel_margin),
             )
             .show(ui, |ui| {
                 egui::ScrollArea::vertical()
                     .id_salt("workspace-scroll")
-                    .show(ui, |ui| {
-                ui.visuals_mut().widgets.inactive.bg_fill = Color32::from_rgb(239, 228, 211);
-                ui.visuals_mut().widgets.hovered.bg_fill = Color32::from_rgb(226, 214, 195);
-                ui.visuals_mut().widgets.active.bg_fill = Color32::from_rgb(212, 198, 177);
-
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        RichText::new("MAYBE / WORDLE")
-                            .monospace()
-                            .strong()
-                            .color(Color32::from_rgb(171, 73, 43)),
-                    );
-                    ui.separator();
-                    let previous_view = self.workspace_view;
-                    for view in [
-                        WorkspaceView::Play,
-                        WorkspaceView::Policy,
-                        WorkspaceView::Diagnostics,
-                        WorkspaceView::Formal,
-                    ] {
-                        ui.selectable_value(&mut self.workspace_view, view, view.label());
-                    }
-                    if self.workspace_view != previous_view {
-                        let next_mode = if self.workspace_view == WorkspaceView::Formal
-                            && self.formal_solver.is_some()
-                        {
-                            GuiSolverMode::FormalOptimal
-                        } else if previous_view == WorkspaceView::Formal {
-                            GuiSolverMode::Predictive
-                        } else {
-                            self.mode
-                        };
-                        if next_mode != self.mode {
-                            self.mode = next_mode;
-                            self.schedule_recompute();
-                        }
-                    }
-                    ui.separator();
-                    let text_label = ui.label(RichText::new("Text").small());
-                    ui.add(
-                        egui::Slider::new(&mut self.text_scale, 0.85..=1.35)
-                            .show_value(false)
-                            .custom_formatter(|value, _| format!("{:.0}%", value * 100.0)),
-                    )
-                    .labelled_by(text_label.id);
-                });
-                ui.add_space(12.0);
-
-                ui.heading(
-                    RichText::new(match self.workspace_view {
-                        WorkspaceView::Play => "Predictive play desk",
-                        WorkspaceView::Policy => "Policy ledger",
-                        WorkspaceView::Diagnostics => "Diagnostics bench",
-                        WorkspaceView::Formal => "Formal proof lab",
-                    })
-                        .size(30.0)
-                        .color(Color32::from_rgb(58, 44, 32)),
-                );
-                ui.label(
-                    RichText::new(match self.workspace_view {
+                    .show(ui, |ui| match self.workspace_view {
                         WorkspaceView::Play => {
-                            "Enter a guess, encode its feedback, then inspect the predictive alternatives."
+                            self.show_play(ui, &ctx);
                         }
                         WorkspaceView::Policy => {
-                            "The active search allocation and predictive artifact contract, separated from play."
+                            show_view_header(
+                                ui,
+                                "Policy",
+                                "Active search allocation, artifact routing, and auditable prior configuration.",
+                            );
+                            self.show_policy_panel(ui);
                         }
                         WorkspaceView::Diagnostics => {
-                            "Runtime state, provenance, recovery, and candidate-pool diagnostics."
+                            show_view_header(
+                                ui,
+                                "Diagnostics",
+                                "Live worker generation, execution route, recovery state, and model provenance.",
+                            );
+                            self.show_diagnostics_panel(ui);
                         }
                         WorkspaceView::Formal => {
-                            "Secondary exact-policy tooling; predictive play remains the primary product."
+                            show_view_header(
+                                ui,
+                                "Formal lab",
+                                "Optional fixed-model exact solver; predictive play stays active independently.",
+                            );
+                            self.show_formal_panel(ui);
                         }
-                    })
-                    .color(Color32::from_rgb(92, 72, 54)),
-                );
-                ui.add_space(12.0);
-
-                if self.mode == GuiSolverMode::Predictive
-                    && let Some(notice) = self.history_coverage.notice()
-                {
-                    ui.label(RichText::new(notice).color(Color32::from_rgb(92, 72, 54)));
-                    ui.add_space(8.0);
-                }
-
-                match self.workspace_view {
-                    WorkspaceView::Policy => {
-                        self.show_policy_panel(ui);
-                        return;
-                    }
-                    WorkspaceView::Diagnostics => {
-                        self.show_diagnostics_panel(ui);
-                        return;
-                    }
-                    WorkspaceView::Formal => {
-                        self.show_formal_panel(ui);
-                        return;
-                    }
-                    WorkspaceView::Play => {}
-                }
-
-                self.show_play(ui, &ctx);
                     });
             });
     }
+}
+
+impl WordleGuiApp {
+    fn handle_global_shortcuts(&mut self, ctx: &egui::Context) {
+        if ctx.egui_wants_keyboard_input() {
+            return;
+        }
+        if ctx.input_mut(|input| input.consume_key(egui::Modifiers::CTRL, egui::Key::Z)) {
+            if self.observations.pop().is_some() {
+                self.schedule_recompute();
+            }
+            return;
+        }
+        if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            self.apply_board_action(BoardAction::Reset);
+            return;
+        }
+        if self.workspace_view != WorkspaceView::Play {
+            return;
+        }
+        let game_active = matches!(
+            game::status(&self.observations, self.rules()),
+            Ok(GameStatus::Active)
+        );
+        if !game_active {
+            return;
+        }
+        let any_widget_focused = ctx.memory(|memory| memory.focused().is_some());
+        if !any_widget_focused
+            && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
+            && self.can_apply_row()
+        {
+            self.commit_current_row();
+            return;
+        }
+        if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Backspace)) {
+            let mut next = self.current_guess.clone();
+            next.pop();
+            self.apply_board_action(BoardAction::ReplaceGuess(next));
+            return;
+        }
+        let typed_letters: String = ctx.input(|input| {
+            if input.modifiers.ctrl || input.modifiers.alt || input.modifiers.command {
+                return String::new();
+            }
+            input
+                .events
+                .iter()
+                .filter_map(|event| match event {
+                    egui::Event::Text(text) => Some(text.as_str()),
+                    _ => None,
+                })
+                .flat_map(str::chars)
+                .filter(char::is_ascii_alphabetic)
+                .collect()
+        });
+        if !typed_letters.is_empty() && self.current_guess.len() < 5 {
+            let mut combined = self.current_guess.clone();
+            combined.push_str(&typed_letters);
+            self.apply_board_action(BoardAction::ReplaceGuess(combined));
+        }
+    }
+
+    fn show_header_bar(&mut self, ui: &mut egui::Ui) {
+        let wide_header = ui.available_width() >= 680.0;
+        let show_zoom_controls = |ui: &mut egui::Ui, text_scale: &mut f32, right_aligned: bool| {
+            let draw_inner = |ui: &mut egui::Ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if right_aligned {
+                    ui.label(theme::mono_text(
+                        format!("{:.0}%", *text_scale * 100.0),
+                        11.5,
+                        theme::HEADER_MUTED,
+                    ));
+                }
+                let text_label = if !right_aligned {
+                    Some(ui.label(theme::body_text("Text", 12.0, theme::HEADER_MUTED)))
+                } else {
+                    None
+                };
+                let slider_resp = ui
+                    .scope(|ui| {
+                        ui.visuals_mut().widgets.inactive.bg_fill = theme::HEADER_TAB_HOVER;
+                        ui.visuals_mut().widgets.inactive.bg_stroke =
+                            egui::Stroke::new(1.0, theme::HEADER_MUTED);
+                        ui.visuals_mut().widgets.inactive.fg_stroke =
+                            egui::Stroke::new(1.5, theme::HEADER_TEXT);
+                        ui.visuals_mut().widgets.hovered.bg_fill = theme::ACCENT;
+                        ui.visuals_mut().widgets.hovered.fg_stroke =
+                            egui::Stroke::new(1.5, Color32::WHITE);
+                        ui.visuals_mut().widgets.active.bg_fill = theme::ACCENT;
+                        ui.visuals_mut().widgets.active.fg_stroke =
+                            egui::Stroke::new(1.5, Color32::WHITE);
+                        ui.spacing_mut().slider_width = 72.0;
+                        ui.add(
+                            egui::Slider::new(text_scale, 0.85..=1.35)
+                                .trailing_fill(true)
+                                .show_value(false)
+                                .custom_formatter(|value, _| format!("{:.0}%", value * 100.0)),
+                        )
+                    })
+                    .inner;
+                if right_aligned {
+                    let label = ui.label(theme::body_text("Text", 12.0, theme::HEADER_MUTED));
+                    slider_resp.labelled_by(label.id);
+                } else if let Some(label) = text_label {
+                    slider_resp.labelled_by(label.id);
+                    ui.label(theme::mono_text(
+                        format!("{:.0}%", *text_scale * 100.0),
+                        11.5,
+                        theme::HEADER_MUTED,
+                    ));
+                }
+            };
+            if right_aligned {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), draw_inner);
+            } else {
+                ui.horizontal(draw_inner);
+            }
+        };
+
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(10.0, 6.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                theme::paint_brand_mark(ui);
+                ui.label(theme::bold_text(
+                    ui,
+                    "Maybe Wordle",
+                    15.5,
+                    theme::HEADER_TEXT,
+                ));
+            });
+
+            let (sep_rect, _) = ui.allocate_exact_size(egui::vec2(1.0, 18.0), egui::Sense::hover());
+            ui.painter().line_segment(
+                [sep_rect.center_top(), sep_rect.center_bottom()],
+                egui::Stroke::new(1.0, theme::HEADER_DIVIDER),
+            );
+
+            let previous_view = self.workspace_view;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                for view in [
+                    WorkspaceView::Play,
+                    WorkspaceView::Policy,
+                    WorkspaceView::Diagnostics,
+                    WorkspaceView::Formal,
+                ] {
+                    let selected = self.workspace_view == view;
+                    let response = ui
+                        .scope(|ui| {
+                            ui.visuals_mut().widgets.hovered.bg_fill = if selected {
+                                theme::HEADER_TAB_ACTIVE_BG
+                            } else {
+                                theme::HEADER_TAB_HOVER
+                            };
+                            ui.visuals_mut().widgets.hovered.bg_stroke =
+                                egui::Stroke::new(1.0, theme::HEADER_MUTED);
+                            ui.visuals_mut().widgets.active.bg_fill = theme::HEADER_TAB_ACTIVE_BG;
+                            ui.add(
+                                egui::Button::new(theme::semibold_text(
+                                    ui,
+                                    view.label(),
+                                    13.0,
+                                    if selected {
+                                        theme::HEADER_TAB_ACTIVE_INK
+                                    } else {
+                                        theme::HEADER_MUTED
+                                    },
+                                ))
+                                .fill(if selected {
+                                    theme::HEADER_TAB_ACTIVE_BG
+                                } else {
+                                    Color32::TRANSPARENT
+                                })
+                                .stroke(egui::Stroke::NONE)
+                                .corner_radius(egui::CornerRadius::same(theme::CONTROL_RADIUS))
+                                .min_size(egui::vec2(0.0, 28.0)),
+                            )
+                        })
+                        .inner;
+                    response.widget_info(|| {
+                        egui::WidgetInfo::selected(
+                            egui::WidgetType::Button,
+                            true,
+                            selected,
+                            view.label(),
+                        )
+                    });
+                    if response.clicked() {
+                        self.workspace_view = view;
+                    }
+                }
+            });
+
+            if self.workspace_view != previous_view {
+                let next_mode = if self.workspace_view == WorkspaceView::Formal
+                    && self.formal_solver.is_some()
+                {
+                    GuiSolverMode::FormalOptimal
+                } else if previous_view == WorkspaceView::Formal {
+                    GuiSolverMode::Predictive
+                } else {
+                    self.mode
+                };
+                if next_mode != self.mode {
+                    self.mode = next_mode;
+                    self.schedule_recompute();
+                }
+            }
+
+            if wide_header {
+                show_zoom_controls(ui, &mut self.text_scale, true);
+            }
+        });
+
+        if !wide_header {
+            ui.add_space(4.0);
+            show_zoom_controls(ui, &mut self.text_scale, false);
+        }
+    }
+}
+
+fn show_view_header(ui: &mut egui::Ui, title: &str, subtitle: &str) {
+    ui.label(theme::bold_text(ui, title, 20.0, theme::INK_PRIMARY));
+    ui.add_space(2.0);
+    ui.label(theme::body_text(subtitle, 13.5, theme::INK_SECONDARY));
+    ui.add_space(14.0);
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -632,12 +800,16 @@ fn is_compact_layout(available_width: f32) -> bool {
 
 fn policy_row(ui: &mut egui::Ui, label: &str, value: &str) {
     ui.horizontal_wrapped(|ui| {
-        ui.label(
-            RichText::new(format!("{label}:"))
-                .monospace()
-                .color(Color32::from_rgb(92, 72, 54)),
+        ui.spacing_mut().item_spacing.x = 12.0;
+        ui.allocate_ui_with_layout(
+            egui::vec2(142.0, 20.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.set_min_width(142.0);
+                ui.label(theme::semibold_text(ui, label, 12.5, theme::INK_SECONDARY));
+            },
         );
-        ui.label(value);
+        ui.label(theme::body_text(value, 13.0, theme::INK_PRIMARY));
     });
 }
 
@@ -658,43 +830,21 @@ fn predictive_registry_summary(config: &PriorConfig) -> String {
 
 fn diagnostic_badge(ui: &mut egui::Ui, label: &str, value: &str) {
     egui::Frame::default()
-        .fill(Color32::from_rgb(239, 228, 211))
-        .corner_radius(6.0)
-        .inner_margin(egui::Margin::symmetric(10, 6))
+        .fill(theme::SURFACE_BG)
+        .stroke(egui::Stroke::new(1.0, theme::BORDER_SUBTLE))
+        .corner_radius(egui::CornerRadius::same(theme::CONTROL_RADIUS + 2))
+        .inner_margin(egui::Margin::symmetric(12, 8))
         .show(ui, |ui| {
-            ui.label(
-                RichText::new(label)
-                    .monospace()
-                    .small()
-                    .color(Color32::from_rgb(171, 73, 43)),
-            );
-            ui.label(RichText::new(value).strong());
+            ui.label(theme::semibold_text(ui, label, 11.5, theme::INK_SUBTLE));
+            ui.add_space(2.0);
+            ui.label(theme::semibold_text(ui, value, 13.5, theme::INK_PRIMARY));
         });
 }
 
 /// The root `Ui` snapshots the global style before `App::ui` runs, so it needs the
 /// visuals directly to match popups and later frames from the first frame onward.
 fn apply_workspace_visuals(ui: &mut egui::Ui) {
-    let visuals = workspace_visuals();
-    ui.ctx().set_visuals(visuals.clone());
-    *ui.visuals_mut() = visuals;
-}
-
-fn workspace_visuals() -> egui::Visuals {
-    let ink = Color32::from_rgb(42, 49, 43);
-    let paper = Color32::from_rgb(246, 240, 232);
-    let mut visuals = egui::Visuals::light();
-    visuals.panel_fill = paper;
-    visuals.window_fill = paper;
-    visuals.faint_bg_color = Color32::from_rgb(238, 231, 221);
-    visuals.extreme_bg_color = Color32::from_rgb(255, 252, 247);
-    visuals.selection.bg_fill = Color32::from_rgb(46, 112, 82);
-    visuals.selection.stroke = egui::Stroke::new(1.0_f32, Color32::WHITE);
-    visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0_f32, ink);
-    visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0_f32, ink);
-    visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.5_f32, ink);
-    visuals.widgets.active.fg_stroke = egui::Stroke::new(1.5_f32, ink);
-    visuals
+    theme::apply_workspace_style(ui);
 }
 
 fn sorted_predictive_indices(
@@ -834,9 +984,9 @@ fn feedback_marker(value: u8) -> &'static str {
 
 fn tile_label_and_color(value: u8) -> (&'static str, Color32, Color32) {
     match value {
-        0 => ("Gray", Color32::from_rgb(124, 126, 130), Color32::BLACK),
-        1 => ("Yellow", Color32::from_rgb(201, 180, 88), Color32::BLACK),
-        _ => ("Green", Color32::from_rgb(106, 170, 100), Color32::BLACK),
+        0 => ("Gray", theme::TILE_ABSENT_BG, theme::TILE_ABSENT_FG),
+        1 => ("Yellow", theme::TILE_PRESENT_BG, theme::TILE_PRESENT_FG),
+        _ => ("Green", theme::TILE_CORRECT_BG, theme::TILE_CORRECT_FG),
     }
 }
 
@@ -1996,7 +2146,7 @@ mod tests {
                 let tile_color = if applied {
                     super::tile_label_and_color(0).1
                 } else {
-                    eframe::egui::Color32::from_rgb(225, 218, 208)
+                    super::theme::TILE_DRAFT_FILL
                 };
                 let tile_rects = output
                     .shapes
@@ -2097,6 +2247,9 @@ mod tests {
                 suggestion_sort: super::SuggestionSort::Rank,
                 suggestion_sort_descending: false,
                 selected_suggestion: None,
+                show_search_options: false,
+                show_move_inspector: false,
+                show_candidates: false,
                 request_sender: Some(request_sender),
                 response_receiver,
                 repaint_ctx: None,
@@ -2161,18 +2314,30 @@ mod tests {
                     _ => None,
                 })
             };
+            let all_texts: Vec<&str> = output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    eframe::egui::Shape::Text(text) => Some(text.galley.text()),
+                    _ => None,
+                })
+                .collect();
             let board_heading = text_rect("Game Board")
                 .or_else(|| text_rect("BOARD / HISTORY"))
-                .expect("production board heading should render");
+                .unwrap_or_else(|| {
+                    panic!("production board heading should render at width {width}: {all_texts:?}")
+                });
             let recommendations_heading = text_rect("Wordle Suggestions")
                 .or_else(|| text_rect("NEXT ACTION"))
-                .expect("production recommendations heading should render");
+                .unwrap_or_else(|| {
+                    panic!("production recommendations heading should render at width {width}: {all_texts:?}")
+                });
             let recommendations_group = output
                 .shapes
                 .iter()
                 .find_map(|shape| match &shape.shape {
                     eframe::egui::Shape::Rect(rect)
-                        if rect.fill == eframe::egui::Color32::TRANSPARENT
+                        if rect.fill == super::theme::SURFACE_BG
                             && rect.stroke.width > 0.0
                             && rect.rect.contains(recommendations_heading.center()) =>
                     {
@@ -2183,7 +2348,8 @@ mod tests {
                 .expect("production recommendations group should render");
 
             let board_fills = [
-                eframe::egui::Color32::from_rgb(225, 218, 208),
+                super::theme::TILE_EMPTY_FILL,
+                super::theme::TILE_DRAFT_FILL,
                 super::tile_label_and_color(0).1,
                 super::tile_label_and_color(1).1,
                 super::tile_label_and_color(2).1,
@@ -2194,6 +2360,8 @@ mod tests {
                 .filter_map(|shape| match &shape.shape {
                     eframe::egui::Shape::Rect(rect)
                         if board_fills.contains(&rect.fill)
+                            && rect.rect.width() >= 40.0
+                            && rect.rect.width() <= 60.0
                             && rect.rect.top() >= board_heading.bottom() =>
                     {
                         Some(rect.rect)
@@ -2205,7 +2373,8 @@ mod tests {
                 board_tiles.len() >= 30,
                 "the six-row board should render at width {width}, applied={applied}: {board_tiles:?}"
             );
-            if text_rect("Wordle Suggestions").is_some() {
+            let side_by_side = recommendations_heading.left() > board_heading.right();
+            if side_by_side {
                 assert!(
                     board_tiles
                         .iter()
@@ -2301,6 +2470,9 @@ mod tests {
             suggestion_sort: super::SuggestionSort::Rank,
             suggestion_sort_descending: false,
             selected_suggestion: None,
+            show_search_options: false,
+            show_move_inspector: false,
+            show_candidates: false,
             request_sender: Some(request_sender),
             response_receiver,
             repaint_ctx: None,
@@ -2348,5 +2520,295 @@ mod tests {
                 .all(|rect| screen_rect.contains_rect(*rect)),
             "feedback buttons should not extend beyond the minimum window: {feedback_tiles:?}"
         );
+    }
+
+    #[test]
+    fn theme_palette_meets_wcag_aa_text_and_control_contrast() {
+        use super::theme::{self, contrast_ratio};
+        let text_pairs = [
+            (
+                "header text on header bg",
+                theme::HEADER_TEXT,
+                theme::HEADER_BG,
+            ),
+            (
+                "header muted on header bg",
+                theme::HEADER_MUTED,
+                theme::HEADER_BG,
+            ),
+            (
+                "header muted on hover pill",
+                theme::HEADER_MUTED,
+                theme::HEADER_TAB_HOVER,
+            ),
+            (
+                "active header tab ink on tab bg",
+                theme::HEADER_TAB_ACTIVE_INK,
+                theme::HEADER_TAB_ACTIVE_BG,
+            ),
+            (
+                "subtle ink on muted surface",
+                theme::INK_SUBTLE,
+                theme::SURFACE_MUTED,
+            ),
+            (
+                "primary ink on canvas",
+                theme::INK_PRIMARY,
+                theme::CANVAS_BG,
+            ),
+            (
+                "primary ink on surface",
+                theme::INK_PRIMARY,
+                theme::SURFACE_BG,
+            ),
+            (
+                "secondary ink on canvas",
+                theme::INK_SECONDARY,
+                theme::CANVAS_BG,
+            ),
+            (
+                "secondary ink on surface",
+                theme::INK_SECONDARY,
+                theme::SURFACE_BG,
+            ),
+            (
+                "secondary ink on muted surface",
+                theme::INK_SECONDARY,
+                theme::SURFACE_MUTED,
+            ),
+            ("subtle ink on canvas", theme::INK_SUBTLE, theme::CANVAS_BG),
+            (
+                "subtle ink on surface",
+                theme::INK_SUBTLE,
+                theme::SURFACE_BG,
+            ),
+            (
+                "white on primary accent",
+                eframe::egui::Color32::WHITE,
+                theme::ACCENT,
+            ),
+            (
+                "white on primary accent hover",
+                eframe::egui::Color32::WHITE,
+                theme::ACCENT_HOVER,
+            ),
+            (
+                "accent ink on soft wash",
+                theme::ACCENT_INK,
+                theme::ACCENT_SOFT,
+            ),
+            (
+                "notice ink on notice bg",
+                theme::NOTICE_INK,
+                theme::NOTICE_BG,
+            ),
+            ("danger on surface", theme::DANGER, theme::SURFACE_BG),
+            ("danger on danger wash", theme::DANGER, theme::DANGER_BG),
+            (
+                "absent tile contrast",
+                theme::TILE_ABSENT_FG,
+                theme::TILE_ABSENT_BG,
+            ),
+            (
+                "present tile contrast",
+                theme::TILE_PRESENT_FG,
+                theme::TILE_PRESENT_BG,
+            ),
+            (
+                "correct tile contrast",
+                theme::TILE_CORRECT_FG,
+                theme::TILE_CORRECT_BG,
+            ),
+        ];
+        for (name, fg, bg) in text_pairs {
+            let ratio = contrast_ratio(fg, bg);
+            assert!(
+                ratio >= 4.5,
+                "{name} must meet WCAG AA normal-text 4.5:1 (got {ratio:.2}:1)"
+            );
+        }
+
+        let ui_pairs = [
+            (
+                "control border on surface",
+                theme::BORDER_CONTROL,
+                theme::SURFACE_BG,
+            ),
+            (
+                "control border on canvas",
+                theme::BORDER_CONTROL,
+                theme::CANVAS_BG,
+            ),
+        ];
+        for (name, fg, bg) in ui_pairs {
+            let ratio = contrast_ratio(fg, bg);
+            assert!(
+                ratio >= 3.0,
+                "{name} must meet WCAG 1.4.11 non-text 3.0:1 (got {ratio:.2}:1)"
+            );
+        }
+    }
+
+    #[test]
+    fn plain_english_summary_tracks_actual_suggestion_state() {
+        let base = Suggestion {
+            value_kind: crate::predictive::types::SuggestionValueKind::ExactAction,
+            finite_value: None,
+            word: "filks".to_string(),
+            entropy: 3.379,
+            solve_probability: 0.0,
+            expected_remaining: 2.07,
+            force_in_two: false,
+            known_absent_letter_hits: 0,
+            worst_non_green_bucket_size: 4,
+            largest_non_green_bucket_mass: 0.25,
+            large_non_green_bucket_count: 1,
+            dangerous_mass_bucket_count: 0,
+            non_green_mass_in_large_buckets: 0.25,
+            proxy_cost: None,
+            large_state_score: None,
+            posterior_answer_probability: 0.0,
+            lookahead_cost: None,
+            exact_cost: Some(2.341),
+        };
+        let split_summary = super::play::plain_english_predictive_summary(&base, 19);
+        assert!(split_summary.contains("2.341"), "{split_summary}");
+        assert!(split_summary.contains("19 answers"), "{split_summary}");
+
+        let forced = Suggestion {
+            force_in_two: true,
+            ..base.clone()
+        };
+        assert!(
+            super::play::plain_english_predictive_summary(&forced, 8)
+                .contains("within 2 more turns")
+        );
+
+        let solved = Suggestion {
+            solve_probability: 1.0,
+            ..base
+        };
+        assert!(
+            super::play::plain_english_predictive_summary(&solved, 1)
+                .contains("solves all modeled remaining answers")
+        );
+    }
+
+    #[test]
+    fn expanded_play_drawers_keep_all_controls_accessible_and_use_guess_loads_draft() {
+        let (solver, root) = worker_fixture_solver();
+        let (request_sender, response_receiver) =
+            spawn_worker(solver.clone(), None).expect("worker spawn");
+        let mut app = super::WordleGuiApp {
+            config: crate::config::PriorConfig::default(),
+            predictive_solver: solver,
+            formal_solver: None,
+            formal_availability: super::FormalAvailability::Absent,
+            formal_receiver: None,
+            formal_cancel: Arc::new(AtomicBool::new(false)),
+            workspace_view: super::WorkspaceView::Play,
+            mode: GuiSolverMode::Predictive,
+            search_profile: GuiSearchProfile::Configured,
+            text_scale: 1.0,
+            date_text: "2026-07-26".to_string(),
+            current_guess: String::new(),
+            feedback_code: "00000".to_string(),
+            current_feedback: [0; 5],
+            observations: Vec::new(),
+            predictive_suggestions: vec![Suggestion {
+                value_kind: crate::predictive::types::SuggestionValueKind::ExactAction,
+                finite_value: None,
+                word: "cigar".to_string(),
+                entropy: 3.1,
+                solve_probability: 0.1,
+                expected_remaining: 2.2,
+                force_in_two: false,
+                known_absent_letter_hits: 0,
+                worst_non_green_bucket_size: 4,
+                largest_non_green_bucket_mass: 0.25,
+                large_non_green_bucket_count: 1,
+                dangerous_mass_bucket_count: 0,
+                non_green_mass_in_large_buckets: 0.25,
+                proxy_cost: None,
+                large_state_score: None,
+                posterior_answer_probability: 0.1,
+                lookahead_cost: None,
+                exact_cost: Some(2.4),
+            }],
+            predictive_candidates: vec![crate::predictive::PredictiveCandidateSummary {
+                word: "cigar".to_string(),
+                probability: 0.5,
+                modeled_weight: 0.5,
+                fallback_support: false,
+            }],
+            candidate_filter: String::new(),
+            absurdle_suggestions: Vec::new(),
+            surviving_count: 2,
+            total_weight: 1.0,
+            predictive_recovery_mode: None,
+            predictive_artifact_state: PredictiveArtifactState::NoPredictiveArtifactAvailable,
+            predictive_model_metadata: String::new(),
+            predictive_finite_search: None,
+            predictive_execution: None,
+            history_coverage: super::HistoryCoverage::NotRequested,
+            top: 10,
+            force_in_two_only: false,
+            hard_mode: false,
+            status: GuiStatus::Ready,
+            formal_explanation: None,
+            suggestion_sort: super::SuggestionSort::Rank,
+            suggestion_sort_descending: false,
+            selected_suggestion: None,
+            show_search_options: true,
+            show_move_inspector: true,
+            show_candidates: true,
+            request_sender: Some(request_sender),
+            response_receiver,
+            repaint_ctx: None,
+            latest_generation: 0,
+            current_request: None,
+            computing: false,
+        };
+
+        app.use_guess_word("cigar");
+        assert_eq!(app.current_guess, "cigar");
+        assert_eq!(app.selected_suggestion.as_deref(), Some("cigar"));
+
+        let context = eframe::egui::Context::default();
+        context.enable_accesskit();
+        let mut frame = eframe::Frame::_new_kittest();
+        let output = run_headless_frame(
+            &context,
+            eframe::egui::RawInput {
+                screen_rect: Some(eframe::egui::Rect::from_min_size(
+                    eframe::egui::Pos2::ZERO,
+                    eframe::egui::vec2(1180.0, 960.0),
+                )),
+                ..Default::default()
+            },
+            |ui| eframe::App::ui(&mut app, ui, &mut frame),
+        );
+        use eframe::egui::accesskit::Role;
+        let update = output
+            .platform_output
+            .accesskit_update
+            .expect("accessibility tree");
+        for (_, node) in &update.nodes {
+            if matches!(
+                node.role(),
+                Role::TextInput | Role::Slider | Role::ComboBox | Role::SpinButton
+            ) {
+                assert!(
+                    match node.label() {
+                        Some(label) => !label.is_empty(),
+                        None => !node.labelled_by().is_empty(),
+                    },
+                    "unnamed {:?} control with expanded drawers",
+                    node.role()
+                );
+            }
+        }
+        drop(app);
+        drop(root);
     }
 }

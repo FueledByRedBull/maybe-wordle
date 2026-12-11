@@ -7,7 +7,7 @@ newly added answers, instead of assuming a fixed answer list.
 [![License](https://img.shields.io/github/license/FueledByRedBull/maybe-wordle)](LICENSE)
 [![Rust 1.97+](https://img.shields.io/badge/rust-1.97%2B-orange)](rust-toolchain.toml)
 
-<img src="docs/assets/gui-play.png" alt="The Maybe Wordle GUI after one guess: the game board with coloured feedback tiles on the left and ten ranked suggestions with entropy, remaining-candidate and cost columns on the right" width="820">
+<img src="docs/assets/gui-play.png" alt="The Maybe Wordle GUI after one guess: the interactive game board with coloured feedback tiles on the left and the recommended next move with ranked alternatives on the right" width="820">
 
 Classic Wordle solvers assume a fixed answer list and a uniform prior. Since
 February 2026 NYT has reused past answers and keeps adding new ones, so Maybe
