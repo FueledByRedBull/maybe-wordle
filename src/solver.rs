@@ -1480,8 +1480,32 @@ impl ExactSubsetKey {
     }
 }
 
+struct ExactBoundScratch {
+    masses: [f64; PATTERN_SPACE],
+    largest_weights: [f64; PATTERN_SPACE],
+    touched_patterns: Vec<u8>,
+}
+
+impl ExactBoundScratch {
+    fn new() -> Self {
+        Self {
+            masses: [0.0; PATTERN_SPACE],
+            largest_weights: [0.0; PATTERN_SPACE],
+            touched_patterns: Vec::with_capacity(PATTERN_SPACE),
+        }
+    }
+
+    fn reset(&mut self) {
+        for pattern in self.touched_patterns.drain(..) {
+            self.masses[pattern as usize] = 0.0;
+            self.largest_weights[pattern as usize] = 0.0;
+        }
+    }
+}
+
 struct ExactPartitionFrame {
     masses: [f64; PATTERN_SPACE],
+    largest_weights: [f64; PATTERN_SPACE],
     touched_patterns: Vec<u8>,
     child_subsets: [Vec<usize>; PATTERN_SPACE],
 }
@@ -1490,6 +1514,7 @@ impl ExactPartitionFrame {
     fn new() -> Self {
         Self {
             masses: [0.0; PATTERN_SPACE],
+            largest_weights: [0.0; PATTERN_SPACE],
             touched_patterns: Vec::with_capacity(PATTERN_SPACE),
             child_subsets: array::from_fn(|_| Vec::new()),
         }
@@ -1498,6 +1523,7 @@ impl ExactPartitionFrame {
     fn reset(&mut self) {
         for pattern in self.touched_patterns.drain(..) {
             self.masses[pattern as usize] = 0.0;
+            self.largest_weights[pattern as usize] = 0.0;
             self.child_subsets[pattern as usize].clear();
         }
     }
@@ -1505,6 +1531,9 @@ impl ExactPartitionFrame {
 
 struct ExactSearchScratch {
     frames: Vec<ExactPartitionFrame>,
+    bound: ExactBoundScratch,
+    level_candidates: Vec<Vec<(usize, f64)>>,
+    level_signatures: Vec<rustc_hash::FxHashSet<[u8; EXACT_SUBSET_INLINE_CAPACITY]>>,
     // Sticky with the shared memo: a later memo hit may reuse a pooled continuation.
     used_candidate_pool: bool,
 }
@@ -1513,6 +1542,9 @@ impl ExactSearchScratch {
     fn new() -> Self {
         Self {
             frames: Vec::new(),
+            bound: ExactBoundScratch::new(),
+            level_candidates: Vec::new(),
+            level_signatures: Vec::new(),
             used_candidate_pool: false,
         }
     }
@@ -1524,6 +1556,45 @@ impl ExactSearchScratch {
         let frame = &mut self.frames[depth];
         frame.reset();
         frame
+    }
+
+    fn take_level_candidates(&mut self, depth: usize) -> Vec<(usize, f64)> {
+        while self.level_candidates.len() <= depth {
+            self.level_candidates.push(Vec::new());
+        }
+        let mut buf = std::mem::take(&mut self.level_candidates[depth]);
+        buf.clear();
+        buf
+    }
+
+    fn put_level_candidates(&mut self, depth: usize, mut buf: Vec<(usize, f64)>) {
+        buf.clear();
+        if depth < self.level_candidates.len() {
+            self.level_candidates[depth] = buf;
+        }
+    }
+
+    fn take_level_signatures(
+        &mut self,
+        depth: usize,
+    ) -> rustc_hash::FxHashSet<[u8; EXACT_SUBSET_INLINE_CAPACITY]> {
+        while self.level_signatures.len() <= depth {
+            self.level_signatures.push(rustc_hash::FxHashSet::default());
+        }
+        let mut set = std::mem::take(&mut self.level_signatures[depth]);
+        set.clear();
+        set
+    }
+
+    fn put_level_signatures(
+        &mut self,
+        depth: usize,
+        mut set: rustc_hash::FxHashSet<[u8; EXACT_SUBSET_INLINE_CAPACITY]>,
+    ) {
+        set.clear();
+        if depth < self.level_signatures.len() {
+            self.level_signatures[depth] = set;
+        }
     }
 }
 
@@ -4383,6 +4454,60 @@ mod tests {
                 for (actual, expected) in bounded.iter().zip(all.iter()) {
                     assert_eq!(actual.word, expected.word);
                     assert_eq!(actual.exact_cost, expected.exact_cost);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn exhaustive_and_escalated_exact_bounds_preserve_ranked_prefix() {
+        let mut solver = test_solver(&["cigar", "rebut", "sissy", "humph", "awake", "blush"]);
+        let date = NaiveDate::from_ymd_opt(2026, 3, 9).expect("date");
+        for (mode, exact_threshold, exhaustive_threshold) in [
+            (
+                PredictiveSearchMode::Exact(ExactSuggestionMode::Exhaustive),
+                6,
+                6,
+            ),
+            (PredictiveSearchMode::EscalatedExact, 2, 2),
+        ] {
+            solver.config.exact_threshold = exact_threshold;
+            solver.config.exact_exhaustive_threshold = exhaustive_threshold;
+            for weights in [[1.0; 6], [10.0, 1.0, 2.0, 0.0, 1.0, 3.0]] {
+                let mut state = solver.initial_state(date);
+                state.weights.copy_from_slice(&weights);
+                state.total_weight = weights.iter().sum();
+                let all = solver
+                    .suggestion_batch_internal_with_search_mode_controlled(
+                        &state,
+                        solver.guesses.len(),
+                        None,
+                        PredictiveBookUsage::None,
+                        Some(mode),
+                        &|| false,
+                    )
+                    .expect("full list");
+                for top in [1, 2, 3] {
+                    let bounded = solver
+                        .suggestion_batch_internal_with_search_mode_controlled(
+                            &state,
+                            top,
+                            None,
+                            PredictiveBookUsage::None,
+                            Some(mode),
+                            &|| false,
+                        )
+                        .expect("bounded list");
+                    assert_eq!(bounded.suggestions.len(), top);
+                    assert_eq!(
+                        bounded.execution.root_selection_optimal,
+                        all.execution.root_selection_optimal
+                    );
+                    for (actual, expected) in bounded.suggestions.iter().zip(all.suggestions.iter())
+                    {
+                        assert_eq!(actual.word, expected.word);
+                        assert_eq!(actual.exact_cost, expected.exact_cost);
+                    }
                 }
             }
         }

@@ -367,23 +367,33 @@ impl Solver {
             let mut exact_costs = vec![None; self.guesses.len()];
             // Coverage is the primary ranking key when active, so a cost-only
             // bound must not skip any of its candidates.
-            let bound_ranked_prefix = exact_mode == ExactSuggestionMode::Pooled
-                && three_solve_coverage.is_none()
+            let bound_ranked_prefix = three_solve_coverage.is_none()
                 && top > 0
-                && top < exact_candidates.len();
+                && top < exact_candidates.len()
+                && top < suggestions.len();
             let mut ordered_candidates = exact_candidates
                 .into_iter()
                 .map(|guess_index| (guess_index, 0.0))
                 .collect::<Vec<_>>();
             if bound_ranked_prefix {
-                for (guess_index, bound) in &mut ordered_candidates {
-                    *bound = self.exact_root_cost_lower_bound(
+                let (total_weight, _) = validated_subset_mass(&state.surviving, &state.weights)?;
+                for (index, (guess_index, bound)) in ordered_candidates.iter_mut().enumerate() {
+                    if index % 64 == 0 {
+                        check_predictive_search_cancelled(cancelled)?;
+                    }
+                    *bound = self.exact_root_cost_lower_bound_with_total(
                         *guess_index,
                         &state.surviving,
                         &state.weights,
-                    )?;
+                        total_weight,
+                        &mut exact_scratch.bound,
+                    );
                 }
-                ordered_candidates.sort_by(|left, right| left.1.total_cmp(&right.1));
+                ordered_candidates.sort_by(|left, right| {
+                    left.1
+                        .total_cmp(&right.1)
+                        .then_with(|| left.0.cmp(&right.0))
+                });
             }
             let mut best_exact_costs = Vec::with_capacity(top.min(ordered_candidates.len()));
 
@@ -395,20 +405,27 @@ impl Solver {
                 {
                     break;
                 }
+                let root_bound = if bound_ranked_prefix && best_exact_costs.len() == top {
+                    best_exact_costs[top - 1] + 1e-9
+                } else {
+                    f64::INFINITY
+                };
                 let context = ExactCostContext {
                     subset: &state.surviving,
                     weights: &state.weights,
                     memo: &mut memo,
-                    best_bound: f64::INFINITY,
+                    best_bound: root_bound,
                     scratch: &mut exact_scratch,
                     depth: 0,
                 };
                 let cost = self.exact_cost_for_guess_controlled(guess_index, context, cancelled)?;
-                exact_costs[guess_index] = Some(cost);
-                if bound_ranked_prefix {
-                    best_exact_costs.push(cost);
-                    best_exact_costs.sort_by(f64::total_cmp);
-                    best_exact_costs.truncate(top);
+                if !root_bound.is_finite() || cost < root_bound {
+                    exact_costs[guess_index] = Some(cost);
+                    if bound_ranked_prefix {
+                        best_exact_costs.push(cost);
+                        best_exact_costs.sort_by(f64::total_cmp);
+                        best_exact_costs.truncate(top);
+                    }
                 }
             }
 
@@ -499,18 +516,66 @@ impl Solver {
             let mut exact_scratch = ExactSearchScratch::new();
             let mut exact_costs = vec![None; self.guesses.len()];
 
-            for guess_index in exact_candidates {
+            let bound_ranked_prefix = three_solve_coverage.is_none()
+                && top > 0
+                && top < exact_candidates.len()
+                && top < suggestions.len();
+            let mut ordered_candidates = exact_candidates
+                .into_iter()
+                .map(|guess_index| (guess_index, 0.0))
+                .collect::<Vec<_>>();
+            if bound_ranked_prefix {
+                let (total_weight, _) = validated_subset_mass(&state.surviving, &state.weights)?;
+                for (index, (guess_index, bound)) in ordered_candidates.iter_mut().enumerate() {
+                    if index % 64 == 0 {
+                        check_predictive_search_cancelled(cancelled)?;
+                    }
+                    *bound = self.exact_root_cost_lower_bound_with_total(
+                        *guess_index,
+                        &state.surviving,
+                        &state.weights,
+                        total_weight,
+                        &mut exact_scratch.bound,
+                    );
+                }
+                ordered_candidates.sort_by(|left, right| {
+                    left.1
+                        .total_cmp(&right.1)
+                        .then_with(|| left.0.cmp(&right.0))
+                });
+            }
+            let mut best_exact_costs = Vec::with_capacity(top.min(ordered_candidates.len()));
+
+            for (guess_index, lower_bound) in ordered_candidates {
                 check_predictive_search_cancelled(cancelled)?;
+                if bound_ranked_prefix
+                    && best_exact_costs.len() == top
+                    && lower_bound > best_exact_costs[top - 1] + 1e-10
+                {
+                    break;
+                }
+                let root_bound = if bound_ranked_prefix && best_exact_costs.len() == top {
+                    best_exact_costs[top - 1] + 1e-9
+                } else {
+                    f64::INFINITY
+                };
                 let context = ExactCostContext {
                     subset: &state.surviving,
                     weights: &state.weights,
                     memo: &mut memo,
-                    best_bound: f64::INFINITY,
+                    best_bound: root_bound,
                     scratch: &mut exact_scratch,
                     depth: 0,
                 };
                 let cost = self.exact_cost_for_guess_controlled(guess_index, context, cancelled)?;
-                exact_costs[guess_index] = Some(cost);
+                if !root_bound.is_finite() || cost < root_bound {
+                    exact_costs[guess_index] = Some(cost);
+                    if bound_ranked_prefix {
+                        best_exact_costs.push(cost);
+                        best_exact_costs.sort_by(f64::total_cmp);
+                        best_exact_costs.truncate(top);
+                    }
+                }
             }
 
             roots_evaluated = exact_costs.iter().filter(|cost| cost.is_some()).count();
@@ -1241,6 +1306,7 @@ impl Solver {
         Ok(best_reply)
     }
 
+    #[cfg(test)]
     pub(super) fn exact_root_cost_lower_bound(
         &self,
         guess_index: usize,
@@ -1251,25 +1317,63 @@ impl Solver {
             return Ok(0.0);
         }
         let (total_weight, _) = validated_subset_mass(subset, weights)?;
-        let mut masses = [0.0; PATTERN_SPACE];
-        let mut largest_weights = [0.0_f64; PATTERN_SPACE];
-        for answer_index in subset {
-            let pattern = self.answer_pattern(guess_index, *answer_index) as usize;
-            let weight = weights[*answer_index];
-            masses[pattern] += weight;
-            largest_weights[pattern] = largest_weights[pattern].max(weight);
+        let mut scratch = ExactBoundScratch::new();
+        Ok(self.exact_root_cost_lower_bound_with_total(
+            guess_index,
+            subset,
+            weights,
+            total_weight,
+            &mut scratch,
+        ))
+    }
+
+    fn exact_root_cost_lower_bound_with_total(
+        &self,
+        guess_index: usize,
+        subset: &[usize],
+        weights: &[f64],
+        total_weight: f64,
+        scratch: &mut ExactBoundScratch,
+    ) -> f64 {
+        scratch.reset();
+        for &answer_index in subset {
+            let weight = weights[answer_index];
+            if weight == 0.0 {
+                continue;
+            }
+            let pattern = self.answer_pattern(guess_index, answer_index) as usize;
+            if scratch.masses[pattern] == 0.0 {
+                scratch.touched_patterns.push(pattern as u8);
+            }
+            scratch.masses[pattern] += weight;
+            scratch.largest_weights[pattern] = scratch.largest_weights[pattern].max(weight);
         }
         // Each non-green child needs at least one reply; all its mass except
         // the heaviest answer needs at least one further guess after that.
         // Normalize before summing so valid masses near f64::MAX cannot overflow.
-        let remaining_cost = (0..PATTERN_SPACE)
-            .filter(|pattern| *pattern != ALL_GREEN_PATTERN as usize)
-            .map(|pattern| {
-                masses[pattern] / total_weight
-                    + (masses[pattern] - largest_weights[pattern]) / total_weight
-            })
-            .sum::<f64>();
-        Ok(1.0 + remaining_cost)
+        let mut remaining_cost = 0.0;
+        for &pattern in &scratch.touched_patterns {
+            if pattern == ALL_GREEN_PATTERN {
+                continue;
+            }
+            let idx = pattern as usize;
+            let mass = scratch.masses[idx];
+            remaining_cost +=
+                mass / total_weight + (mass - scratch.largest_weights[idx]) / total_weight;
+        }
+        1.0 + remaining_cost
+    }
+
+    fn small_subset_signature(
+        &self,
+        guess_index: usize,
+        subset: &[usize],
+    ) -> [u8; EXACT_SUBSET_INLINE_CAPACITY] {
+        let mut signature = [0u8; EXACT_SUBSET_INLINE_CAPACITY];
+        for (slot, &answer_index) in signature.iter_mut().zip(subset.iter()) {
+            *slot = self.answer_pattern(guess_index, answer_index);
+        }
+        signature
     }
 
     pub(super) fn exact_cost_for_guess_controlled(
@@ -1296,37 +1400,61 @@ impl Solver {
 
         let (total_weight, _) = validated_subset_mass(subset, weights)?;
         let mut ordered_patterns = [0u8; PATTERN_SPACE];
+        let mut branch_lbs = [0.0_f64; PATTERN_SPACE];
+        let mut remaining_lb = 0.0_f64;
         let ordered_len = {
             let frame = scratch.frame_mut(depth);
-            for answer_index in subset {
-                let pattern = self.answer_pattern(guess_index, *answer_index) as usize;
+            for &answer_index in subset {
+                let pattern = self.answer_pattern(guess_index, answer_index) as usize;
                 if frame.child_subsets[pattern].is_empty() {
                     frame.touched_patterns.push(pattern as u8);
                 }
-                frame.masses[pattern] += weights[*answer_index];
-                frame.child_subsets[pattern].push(*answer_index);
+                let weight = weights[answer_index];
+                frame.masses[pattern] += weight;
+                frame.largest_weights[pattern] = frame.largest_weights[pattern].max(weight);
+                frame.child_subsets[pattern].push(answer_index);
             }
             let len = frame.touched_patterns.len();
             ordered_patterns[..len].copy_from_slice(&frame.touched_patterns);
             let masses = &frame.masses;
             ordered_patterns[..len]
                 .sort_by(|left, right| masses[*right as usize].total_cmp(&masses[*left as usize]));
+            for &pattern in &ordered_patterns[..len] {
+                if pattern == ALL_GREEN_PATTERN {
+                    continue;
+                }
+                let idx = pattern as usize;
+                let mass = frame.masses[idx];
+                if mass > 0.0 {
+                    let lb =
+                        mass / total_weight + (mass - frame.largest_weights[idx]) / total_weight;
+                    branch_lbs[idx] = lb;
+                    remaining_lb += lb;
+                }
+            }
             len
         };
+
+        if best_bound.is_finite() && 1.0 + remaining_lb > best_bound + 1e-10 {
+            return Ok(1.0 + remaining_lb);
+        }
 
         let mut cost = 1.0;
         for pattern in ordered_patterns[..ordered_len].iter().copied() {
             check_predictive_search_cancelled(cancelled)?;
-            let mass = scratch.frames[depth].masses[pattern as usize];
+            let idx = pattern as usize;
+            let mass = scratch.frames[depth].masses[idx];
             if mass == 0.0 {
                 continue;
             }
+            remaining_lb = (remaining_lb - branch_lbs[idx]).max(0.0);
             let branch_probability = mass / total_weight;
             let child_cost = if pattern == ALL_GREEN_PATTERN {
                 0.0
+            } else if scratch.frames[depth].child_subsets[idx].len() == 1 {
+                1.0
             } else {
-                let child_subset =
-                    std::mem::take(&mut scratch.frames[depth].child_subsets[pattern as usize]);
+                let child_subset = std::mem::take(&mut scratch.frames[depth].child_subsets[idx]);
                 let result =
                     if child_subset.len() == subset.len() && child_subset.as_slice() == subset {
                         Ok(f64::INFINITY)
@@ -1340,12 +1468,15 @@ impl Solver {
                             cancelled,
                         )
                     };
-                scratch.frames[depth].child_subsets[pattern as usize] = child_subset;
+                scratch.frames[depth].child_subsets[idx] = child_subset;
                 result?
             };
             cost += branch_probability * child_cost;
             if cost >= best_bound {
                 return Ok(cost);
+            }
+            if best_bound.is_finite() && cost + remaining_lb > best_bound + 1e-10 {
+                return Ok(cost + remaining_lb);
             }
         }
 
@@ -1370,116 +1501,281 @@ impl Solver {
             return Ok(1.0);
         }
 
+        let (total_weight, largest_weight) = validated_subset_mass(subset, weights)?;
+        if subset.len() == 2 {
+            let w0 = weights[subset[0]];
+            let w1 = weights[subset[1]];
+            let (heaviest, other_weight) = if w0 >= w1 {
+                (subset[0], w1)
+            } else {
+                (subset[1], w0)
+            };
+            if self.guess_index.contains_key(&self.answers[heaviest].word) {
+                return Ok(if other_weight > 0.0 {
+                    1.0 + (other_weight / total_weight)
+                } else {
+                    1.0
+                });
+            }
+        }
+
         let key = ExactSubsetKey::from_sorted_subset(subset);
         if let Some(cached) = memo.get(&key) {
             return Ok(*cached);
         }
 
         let suggestion_mode = exact_suggestion_mode(&self.config, subset.len());
-        let scores = match suggestion_mode {
+        let lower_bound = 1.0 + ((total_weight - largest_weight) / total_weight);
+        for answer_index in subset {
+            debug_assert!(u16::try_from(*answer_index).is_ok());
+        }
+
+        let mut best_cost = f64::INFINITY;
+        match suggestion_mode {
             Some(ExactSuggestionMode::Exhaustive) => {
-                let mut scores = (0..self.guesses.len()).collect::<Vec<_>>();
-                // Seed the incumbent with a legal answer guess carrying the most mass.
-                if let Some(guess_index) = subset
-                    .iter()
-                    .copied()
-                    .filter_map(|answer_index| {
-                        let weight = weights.get(answer_index).copied()?;
-                        if !weight.is_finite() || weight <= 0.0 {
-                            return None;
-                        }
-                        let guess_index = self
-                            .answers
-                            .get(answer_index)
-                            .and_then(|answer| self.guess_index.get(&answer.word))
-                            .copied()?;
-                        Some((weight, guess_index))
-                    })
-                    .max_by(|left, right| {
-                        left.0
-                            .total_cmp(&right.0)
-                            .then_with(|| right.1.cmp(&left.1))
-                    })
-                    .map(|(_, guess_index)| guess_index)
-                    && let Some(position) = scores.iter().position(|index| *index == guess_index)
-                {
-                    scores.swap(0, position);
+                let dedup_signatures = subset.len() <= EXACT_SUBSET_INLINE_CAPACITY;
+                let mut seen_signatures = if dedup_signatures {
+                    Some(scratch.take_level_signatures(depth))
+                } else {
+                    None
+                };
+
+                // Seed the incumbent with surviving legal answers ordered by descending mass.
+                let mut answer_guesses = [(0.0_f64, 0usize); EXACT_SUBSET_INLINE_CAPACITY];
+                let mut answer_guess_len = 0usize;
+                let mut overflow_answer_guesses = Vec::new();
+                for &answer_index in subset {
+                    let weight = weights[answer_index];
+                    if weight <= 0.0 {
+                        continue;
+                    }
+                    let Some(&guess_index) = self.guess_index.get(&self.answers[answer_index].word)
+                    else {
+                        continue;
+                    };
+                    if answer_guess_len < EXACT_SUBSET_INLINE_CAPACITY {
+                        answer_guesses[answer_guess_len] = (weight, guess_index);
+                        answer_guess_len += 1;
+                    } else {
+                        overflow_answer_guesses.push((weight, guess_index));
+                    }
                 }
-                scores
+                let mut proven_optimal = false;
+                let try_answer_slice = |pairs: &mut [(f64, usize)]| {
+                    pairs.sort_by(|left, right| {
+                        right
+                            .0
+                            .total_cmp(&left.0)
+                            .then_with(|| left.1.cmp(&right.1))
+                    });
+                };
+                if overflow_answer_guesses.is_empty() {
+                    try_answer_slice(&mut answer_guesses[..answer_guess_len]);
+                } else {
+                    overflow_answer_guesses.extend_from_slice(&answer_guesses[..answer_guess_len]);
+                    try_answer_slice(&mut overflow_answer_guesses);
+                }
+                let seeded_answers: &[(f64, usize)] = if overflow_answer_guesses.is_empty() {
+                    &answer_guesses[..answer_guess_len]
+                } else {
+                    &overflow_answer_guesses
+                };
+
+                for &(answer_weight, guess_index) in seeded_answers {
+                    check_predictive_search_cancelled(cancelled)?;
+                    let lb = self.exact_root_cost_lower_bound_with_total(
+                        guess_index,
+                        subset,
+                        weights,
+                        total_weight,
+                        &mut scratch.bound,
+                    );
+                    if best_cost.is_finite() && lb > best_cost + 1e-10 {
+                        continue;
+                    }
+                    if let Some(seen) = seen_signatures.as_mut() {
+                        let sig = self.small_subset_signature(guess_index, subset);
+                        if !seen.insert(sig) {
+                            continue;
+                        }
+                    }
+                    let is_singleton_split = answer_weight == largest_weight
+                        && scratch.bound.touched_patterns.iter().all(|&pattern| {
+                            pattern == ALL_GREEN_PATTERN
+                                || scratch.bound.masses[pattern as usize]
+                                    == scratch.bound.largest_weights[pattern as usize]
+                        });
+                    let cost = self.exact_cost_for_guess_controlled(
+                        guess_index,
+                        ExactCostContext {
+                            subset,
+                            weights,
+                            memo,
+                            best_bound: best_cost,
+                            scratch,
+                            depth,
+                        },
+                        cancelled,
+                    )?;
+                    if cost < best_cost {
+                        best_cost = cost;
+                        if is_singleton_split || best_cost <= lower_bound {
+                            proven_optimal = true;
+                            break;
+                        }
+                    }
+                }
+
+                if !proven_optimal {
+                    let mut candidates = scratch.take_level_candidates(depth);
+                    for guess_index in 0..self.guesses.len() {
+                        if guess_index % 64 == 0 {
+                            check_predictive_search_cancelled(cancelled)?;
+                        }
+                        let lb = self.exact_root_cost_lower_bound_with_total(
+                            guess_index,
+                            subset,
+                            weights,
+                            total_weight,
+                            &mut scratch.bound,
+                        );
+                        if best_cost.is_finite() && lb > best_cost + 1e-10 {
+                            continue;
+                        }
+                        candidates.push((guess_index, lb));
+                    }
+                    candidates.sort_by(|left, right| {
+                        left.1
+                            .total_cmp(&right.1)
+                            .then_with(|| left.0.cmp(&right.0))
+                    });
+
+                    for &(guess_index, lb) in &candidates {
+                        check_predictive_search_cancelled(cancelled)?;
+                        if best_cost.is_finite() && lb > best_cost + 1e-10 {
+                            break;
+                        }
+                        if let Some(seen) = seen_signatures.as_mut() {
+                            let sig = self.small_subset_signature(guess_index, subset);
+                            if !seen.insert(sig) {
+                                continue;
+                            }
+                        }
+                        let cost = self.exact_cost_for_guess_controlled(
+                            guess_index,
+                            ExactCostContext {
+                                subset,
+                                weights,
+                                memo,
+                                best_bound: best_cost,
+                                scratch,
+                                depth,
+                            },
+                            cancelled,
+                        )?;
+                        if cost < best_cost {
+                            best_cost = cost;
+                            if best_cost <= lower_bound {
+                                break;
+                            }
+                        }
+                    }
+                    scratch.put_level_candidates(depth, candidates);
+                }
+
+                if let Some(seen) = seen_signatures {
+                    scratch.put_level_signatures(depth, seen);
+                }
             }
             Some(ExactSuggestionMode::Pooled) | None => {
                 scratch.used_candidate_pool = true;
-                self.top_guess_indexes_for_subset_controlled(
+                let scores = self.top_guess_indexes_for_subset_controlled(
                     subset,
                     weights,
                     self.config.exact_candidate_pool,
                     cancelled,
-                )?
-            }
-        };
-        let lower_bound = weighted_exact_lower_bound(subset, weights)?;
-        for answer_index in subset {
-            debug_assert!(u16::try_from(*answer_index).is_ok());
-        }
-        let mut best_cost = f64::INFINITY;
-        for guess_index in scores.iter().copied() {
-            check_predictive_search_cancelled(cancelled)?;
-            if best_cost.is_finite()
-                && self.exact_root_cost_lower_bound(guess_index, subset, weights)?
-                    > best_cost + 1e-10
-            {
-                continue;
-            }
-            let cost = self.exact_cost_for_guess_controlled(
-                guess_index,
-                ExactCostContext {
-                    subset,
-                    weights,
-                    memo,
-                    best_bound: best_cost,
-                    scratch,
-                    depth,
-                },
-                cancelled,
-            )?;
-            if cost < best_cost {
-                best_cost = cost;
-                if best_cost <= lower_bound {
-                    break;
-                }
-            }
-        }
-        if !best_cost.is_finite()
-            && matches!(suggestion_mode, Some(ExactSuggestionMode::Pooled) | None)
-        {
-            let shortlisted = scores.into_iter().collect::<HashSet<_>>();
-            for guess_index in 0..self.guesses.len() {
-                check_predictive_search_cancelled(cancelled)?;
-                if shortlisted.contains(&guess_index) {
-                    continue;
-                }
-                if best_cost.is_finite()
-                    && self.exact_root_cost_lower_bound(guess_index, subset, weights)?
-                        > best_cost + 1e-10
-                {
-                    continue;
-                }
-                let cost = self.exact_cost_for_guess_controlled(
-                    guess_index,
-                    ExactCostContext {
+                )?;
+                let mut candidates = scratch.take_level_candidates(depth);
+                for (index, &guess_index) in scores.iter().enumerate() {
+                    if index % 64 == 0 {
+                        check_predictive_search_cancelled(cancelled)?;
+                    }
+                    let lb = self.exact_root_cost_lower_bound_with_total(
+                        guess_index,
                         subset,
                         weights,
-                        memo,
-                        best_bound: best_cost,
-                        scratch,
-                        depth,
-                    },
-                    cancelled,
-                )?;
-                if cost < best_cost {
-                    best_cost = cost;
-                    if best_cost <= lower_bound {
+                        total_weight,
+                        &mut scratch.bound,
+                    );
+                    candidates.push((guess_index, lb));
+                }
+                candidates.sort_by(|left, right| {
+                    left.1
+                        .total_cmp(&right.1)
+                        .then_with(|| left.0.cmp(&right.0))
+                });
+                for &(guess_index, lb) in &candidates {
+                    check_predictive_search_cancelled(cancelled)?;
+                    if best_cost.is_finite() && lb > best_cost + 1e-10 {
                         break;
+                    }
+                    let cost = self.exact_cost_for_guess_controlled(
+                        guess_index,
+                        ExactCostContext {
+                            subset,
+                            weights,
+                            memo,
+                            best_bound: best_cost,
+                            scratch,
+                            depth,
+                        },
+                        cancelled,
+                    )?;
+                    if cost < best_cost {
+                        best_cost = cost;
+                        if best_cost <= lower_bound {
+                            break;
+                        }
+                    }
+                }
+                scratch.put_level_candidates(depth, candidates);
+
+                if !best_cost.is_finite() {
+                    let shortlisted = scores.into_iter().collect::<HashSet<_>>();
+                    for guess_index in 0..self.guesses.len() {
+                        check_predictive_search_cancelled(cancelled)?;
+                        if shortlisted.contains(&guess_index) {
+                            continue;
+                        }
+                        if best_cost.is_finite()
+                            && self.exact_root_cost_lower_bound_with_total(
+                                guess_index,
+                                subset,
+                                weights,
+                                total_weight,
+                                &mut scratch.bound,
+                            ) > best_cost + 1e-10
+                        {
+                            continue;
+                        }
+                        let cost = self.exact_cost_for_guess_controlled(
+                            guess_index,
+                            ExactCostContext {
+                                subset,
+                                weights,
+                                memo,
+                                best_bound: best_cost,
+                                scratch,
+                                depth,
+                            },
+                            cancelled,
+                        )?;
+                        if cost < best_cost {
+                            best_cost = cost;
+                            if best_cost <= lower_bound {
+                                break;
+                            }
+                        }
                     }
                 }
             }
