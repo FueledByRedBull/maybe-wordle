@@ -18,6 +18,16 @@ impl Solver {
             .expect("default weight snapshots must construct a valid initial state")
     }
 
+    pub(super) fn preserve_fallback_tier_on_exhaustion(&self, fallback_active: bool) -> bool {
+        fallback_active
+            && self.fallback_tier_mask.is_some()
+            && self
+                .config
+                .fallback_tier
+                .as_ref()
+                .is_some_and(|tier| tier.preserve_on_core_exhaustion)
+    }
+
     /// Freeze one core/tail distribution; feedback only conditions these weights.
     pub fn fixed_posterior_state(&self, as_of: NaiveDate) -> Result<SolveState> {
         self.freeze_core_tail(self.initial_state_with_modeled_weights(as_of, None)?)
@@ -51,11 +61,25 @@ impl Solver {
         if !tail_mass.is_finite() || !(0.0..=1.0).contains(&tail_mass) {
             bail!("fallback prior mass must be a finite probability");
         }
+        let tail_recovery_total =
+            if self.config.fallback_tier.is_some() && self.fallback_tier_mask.is_some() {
+                eligible
+                    .iter()
+                    .filter(|index| state.modeled_weights[**index] <= 0.0)
+                    .map(|index| state.recovery_weights[*index])
+                    .sum::<f64>()
+            } else {
+                0.0
+            };
         for index in &eligible {
             state.weights[*index] = if state.modeled_weights[*index] > 0.0 {
                 (1.0 - tail_mass) * state.modeled_weights[*index] / core_total
             } else if tail_count > 0 {
-                tail_mass / tail_count as f64
+                if tail_recovery_total > 0.0 {
+                    tail_mass * state.recovery_weights[*index] / tail_recovery_total
+                } else {
+                    tail_mass / tail_count as f64
+                }
             } else {
                 0.0
             };
@@ -135,15 +159,47 @@ impl Solver {
             }
         }
         fallback_surviving.sort_unstable();
-        let fallback_weight = if fallback_surviving.is_empty() {
-            0.0
-        } else {
+        if !fallback_surviving.is_empty() {
             let prior_mass = self.config.fallback_prior_mass.clamp(0.0, 0.999_999);
-            modeled_total_weight * (prior_mass / (1.0 - prior_mass))
-                / fallback_surviving.len() as f64
-        };
-        for index in &fallback_surviving {
-            recovery_weights[*index] = fallback_weight;
+            if let (Some(tier), Some(mask)) = (
+                self.config.fallback_tier.as_ref(),
+                self.fallback_tier_mask.as_deref(),
+            ) {
+                let base_scale = if modeled_total_weight > 0.0 {
+                    modeled_total_weight
+                } else {
+                    1.0
+                };
+                let total_fallback_weight = base_scale * (prior_mass / (1.0 - prior_mass));
+                let tier1_count = fallback_surviving
+                    .iter()
+                    .filter(|index| mask[**index])
+                    .count();
+                let tier2_count = fallback_surviving.len() - tier1_count;
+                if tier1_count > 0 && tier2_count > 0 {
+                    let share = tier.tier_mass_share;
+                    let tier1_weight = total_fallback_weight * share / tier1_count as f64;
+                    let tier2_weight = total_fallback_weight * (1.0 - share) / tier2_count as f64;
+                    for index in &fallback_surviving {
+                        recovery_weights[*index] = if mask[*index] {
+                            tier1_weight
+                        } else {
+                            tier2_weight
+                        };
+                    }
+                } else {
+                    let fallback_weight = total_fallback_weight / fallback_surviving.len() as f64;
+                    for index in &fallback_surviving {
+                        recovery_weights[*index] = fallback_weight;
+                    }
+                }
+            } else {
+                let fallback_weight = modeled_total_weight * (prior_mass / (1.0 - prior_mass))
+                    / fallback_surviving.len() as f64;
+                for index in &fallback_surviving {
+                    recovery_weights[*index] = fallback_weight;
+                }
+            }
         }
 
         let (surviving, recovery_mode_used) = if modeled_total_weight > 0.0 {
@@ -318,11 +374,28 @@ impl Solver {
                     None
                 }
                 mode => {
-                    for index in &state.surviving {
-                        state.weights[*index] = self
-                            .config
-                            .recovery
-                            .repair_weight(state.recovery_weights[*index], state.surviving.len());
+                    let preserve_tier =
+                        self.preserve_fallback_tier_on_exhaustion(state.fallback_active);
+                    let tier_sum = if preserve_tier {
+                        state
+                            .surviving
+                            .iter()
+                            .map(|index| state.recovery_weights[*index])
+                            .sum::<f64>()
+                    } else {
+                        0.0
+                    };
+                    if preserve_tier && tier_sum > 0.0 {
+                        for index in &state.surviving {
+                            state.weights[*index] = state.recovery_weights[*index] / tier_sum;
+                        }
+                    } else {
+                        for index in &state.surviving {
+                            state.weights[*index] = self.config.recovery.repair_weight(
+                                state.recovery_weights[*index],
+                                state.surviving.len(),
+                            );
+                        }
                     }
                     Some(mode)
                 }

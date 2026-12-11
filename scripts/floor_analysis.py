@@ -10,6 +10,7 @@ Results and method: docs/superpowers/plans/2026-10-03-subthree-research.md, "Oct
 
   check            floor <= exact optimum <= strategy on small pools; replay of the 2026-08-25 pool
   pool DATE        floor and a concrete strategy for the never-used pool on DATE
+  pool-file PATH   floor, concrete strategy, and dev recall for an unlisted candidate file
   never CSV        floor on every third development date and oracle play of the day's answer (slow)
   summary CSV      totals, per-fold floors and the matched comparison from a `never` CSV
   projection       floors for random smaller never-used pools
@@ -407,6 +408,32 @@ def cmd_pool(args):
           f" [{time.time()-t:.0f}s]")
 
 
+def cmd_pool_file(args):
+    guesses, seed, hist, games = load()
+    gset, sset = set(guesses), set(seed)
+    pool = sorted(set(read_words(args.path)) & gset - sset)
+    if args.exclude_used_before:
+        used = classify(seed, hist, args.exclude_used_before)[1]
+        pool = [w for w in pool if w not in used]
+    if args.no_ed:
+        pool = [w for w in pool if not w.endswith("ed")]
+    if not pool:
+        raise SystemExit("empty unlisted candidate pool after filtering")
+    dev_news = [classify(seed, hist, d)[2] for d, _, _ in games if classify(seed, hist, d)[3] == "new"]
+    t = time.time()
+    PT, row_guess = build(guesses, pool)
+    rows = np.arange(len(pool), dtype=np.int64)
+    best, firsts, vals = floor_for_pool(PT, row_guess, rows, top=args.top)
+    strat = Strategy(PT, row_guess, width=4)
+    best_ach, best_g = min((strat.root(rows, int(g)), int(g)) for g in firsts[:3])
+    n = len(pool)
+    hits = sum(w in set(pool) for w in dev_news)
+    print(f"{args.path} unlisted pool {n}: floor {best} ({best/n:.4f}/game), strategy {best_ach} "
+          f"({best_ach/n:.4f}/game, opener {guesses[best_g]}), dev new-word recall {hits}/{len(dev_news)} "
+          f"({100*hits/len(dev_news):.1f}%), best openers by floor {[guesses[g] for g in firsts[:6]]} "
+          f"{list(map(int, vals[:6]))} [{time.time()-t:.1f}s]")
+
+
 def cmd_never(args):
     guesses, seed, hist, games = load()
     answers, arow, PT, row_guess = build_answers(guesses, seed, hist)
@@ -651,12 +678,17 @@ def main(argv=None):
     for name in ("check", "projection", "reused", "dormant", "mix", "signals"):
         sub.add_parser(name)
     sub.add_parser("pool").add_argument("date")
+    pf = sub.add_parser("pool-file")
+    pf.add_argument("path")
+    pf.add_argument("--exclude-used-before", default=None)
+    pf.add_argument("--no-ed", action="store_true")
+    pf.add_argument("--top", type=int, default=400)
     sub.add_parser("never").add_argument("csv")
     sub.add_parser("summary").add_argument("csv")
     args = parser.parse_args(argv)
-    {"check": cmd_check, "pool": cmd_pool, "never": cmd_never, "summary": cmd_summary,
-     "projection": cmd_projection, "reused": cmd_reused, "dormant": cmd_dormant, "mix": cmd_mix,
-     "signals": cmd_signals}[args.command](args)
+    {"check": cmd_check, "pool": cmd_pool, "pool-file": cmd_pool_file, "never": cmd_never,
+     "summary": cmd_summary, "projection": cmd_projection, "reused": cmd_reused,
+     "dormant": cmd_dormant, "mix": cmd_mix, "signals": cmd_signals}[args.command](args)
 
 
 if __name__ == "__main__":

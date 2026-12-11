@@ -1,4 +1,8 @@
-use std::{collections::BTreeMap, fs, path::Path};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -98,6 +102,23 @@ impl Default for ProxyWeights {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FallbackTierConfig {
+    /// Newline-delimited five-letter word list prioritized inside the unlisted fallback tail.
+    /// Relative paths are resolved against the project root.
+    pub words_path: PathBuf,
+    /// Fraction of fallback prior mass allocated to preferred unlisted words, in `(0, 1)`.
+    pub tier_mass_share: f64,
+    /// Keep two-tier relative weights when core support is exhausted instead of flattening them
+    /// under `uniform_over_support`.
+    #[serde(default = "default_true")]
+    pub preserve_on_core_exhaustion: bool,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PriorConfig {
@@ -172,6 +193,8 @@ pub struct PriorConfig {
     pub proxy_weights: ProxyWeights,
     pub proxy_small_state_lower_bound_threshold: usize,
     pub recovery: RecoveryPolicy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_tier: Option<FallbackTierConfig>,
     pub manual_weights: BTreeMap<String, f64>,
 }
 
@@ -249,6 +272,7 @@ impl Default for PriorConfig {
             proxy_weights: ProxyWeights::default(),
             proxy_small_state_lower_bound_threshold: 12,
             recovery: RecoveryPolicy::default(),
+            fallback_tier: None,
             manual_weights: BTreeMap::new(),
         }
     }
@@ -669,6 +693,36 @@ mode = "strict"
         assert_eq!(decoded.sync_retry_backoff_millis, 500);
         assert_eq!(decoded.proxy_weights.entropy_w, 1.1);
         assert_eq!(decoded.recovery.mode.label(), "uniform_over_support");
+    }
+
+    #[test]
+    fn fallback_tier_is_omitted_by_default_and_round_trips_when_set() {
+        let default_toml = toml::to_string_pretty(&PriorConfig::default()).expect("serialize");
+        assert!(!default_toml.contains("fallback_tier"));
+
+        let config = PriorConfig {
+            fallback_tier: Some(super::FallbackTierConfig {
+                words_path: std::path::PathBuf::from("target/audit-work/tier1.txt"),
+                tier_mass_share: 0.9,
+                preserve_on_core_exhaustion: true,
+            }),
+            ..PriorConfig::default()
+        };
+        let encoded = toml::to_string_pretty(&config).expect("encode fallback tier");
+        assert!(encoded.contains("[fallback_tier]"));
+        let decoded: PriorConfig = toml::from_str(&encoded).expect("decode fallback tier");
+        assert_eq!(decoded.fallback_tier, config.fallback_tier);
+
+        let partial = r#"
+[fallback_tier]
+words_path = "tier.txt"
+tier_mass_share = 0.85
+"#;
+        let parsed: PriorConfig = toml::from_str(partial).expect("parse partial fallback tier");
+        let tier = parsed.fallback_tier.expect("fallback tier present");
+        assert_eq!(tier.words_path, std::path::PathBuf::from("tier.txt"));
+        assert_eq!(tier.tier_mass_share, 0.85);
+        assert!(tier.preserve_on_core_exhaustion);
     }
 
     #[test]
