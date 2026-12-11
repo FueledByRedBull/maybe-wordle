@@ -70,8 +70,15 @@ impl PatternTable {
         Ok(table)
     }
 
+    #[inline]
     pub fn get(&self, guess_index: usize, answer_index: usize) -> u8 {
         self.data[(guess_index * self.answer_count) + answer_index]
+    }
+
+    #[inline]
+    pub fn row(&self, guess_index: usize) -> &[u8] {
+        let start = guess_index * self.answer_count;
+        &self.data[start..start + self.answer_count]
     }
 
     /// Read an immutable artifact without repairing or replacing it on failure.

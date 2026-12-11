@@ -5195,6 +5195,37 @@ impl Solver {
             .iter()
             .map(|index| weights[*index] / total_weight)
             .collect::<Vec<_>>();
+        self.assess_danger_from_posterior(&mut posterior, subset.len(), metrics)
+    }
+
+    pub(super) fn assess_packed_subset_danger(
+        &self,
+        subset: &[u16],
+        local_weights: &[f64],
+        total_weight: f64,
+        metrics: &[GuessMetrics],
+    ) -> StateDangerAssessment {
+        if metrics.is_empty() || total_weight <= 0.0 {
+            return StateDangerAssessment {
+                danger_score: 0.0,
+                dangerous_lookahead: false,
+                dangerous_exact: false,
+            };
+        }
+
+        let mut posterior = subset
+            .iter()
+            .map(|&slot| local_weights[slot as usize] / total_weight)
+            .collect::<Vec<_>>();
+        self.assess_danger_from_posterior(&mut posterior, subset.len(), metrics)
+    }
+
+    fn assess_danger_from_posterior(
+        &self,
+        posterior: &mut [f64],
+        subset_len: usize,
+        metrics: &[GuessMetrics],
+    ) -> StateDangerAssessment {
         posterior.sort_by(|left, right| right.total_cmp(left));
         let top_concentration = posterior
             .iter()
@@ -5215,8 +5246,7 @@ impl Solver {
                     .abs_diff(best.worst_non_green_bucket_size)
                     >= self.config.danger_size_disagreement_threshold
         });
-        let worst_bucket_ratio =
-            best.worst_non_green_bucket_size as f64 / subset.len().max(1) as f64;
+        let worst_bucket_ratio = best.worst_non_green_bucket_size as f64 / subset_len.max(1) as f64;
         let ambiguous_bucket_pressure = (best.high_mass_ambiguous_bucket_count as f64
             / self.config.danger_ambiguity_saturation_count as f64)
             .min(1.0);
