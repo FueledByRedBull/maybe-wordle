@@ -617,15 +617,34 @@ impl<'a> FiniteSearchRunner<'a> {
                         None
                     }
                     mode => {
-                        for (answer_index, weight) in &mut active {
-                            if !self.control.poll(false) {
-                                return Ok(None);
+                        let preserve_tier = self
+                            .solver
+                            .preserve_fallback_tier_on_exhaustion(fallback_active);
+                        let tier_sum = if preserve_tier {
+                            active
+                                .iter()
+                                .map(|(answer_index, _)| basis.recovery_weights[*answer_index])
+                                .sum::<f64>()
+                        } else {
+                            0.0
+                        };
+                        if preserve_tier && tier_sum > 0.0 {
+                            for (answer_index, weight) in &mut active {
+                                if !self.control.poll(false) {
+                                    return Ok(None);
+                                }
+                                *weight = basis.recovery_weights[*answer_index] / tier_sum;
                             }
-                            *weight = self
-                                .solver
-                                .config
-                                .recovery
-                                .repair_weight(basis.recovery_weights[*answer_index], active_count);
+                        } else {
+                            for (answer_index, weight) in &mut active {
+                                if !self.control.poll(false) {
+                                    return Ok(None);
+                                }
+                                *weight = self.solver.config.recovery.repair_weight(
+                                    basis.recovery_weights[*answer_index],
+                                    active_count,
+                                );
+                            }
                         }
                         Some(mode)
                     }

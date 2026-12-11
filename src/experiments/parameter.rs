@@ -546,6 +546,17 @@ pub fn validate_predictive_config(config: &PriorConfig) -> Result<()> {
     if config.sync_request_timeout_seconds == 0 {
         bail!("sync_request_timeout_seconds must be positive");
     }
+    if let Some(tier) = &config.fallback_tier {
+        if tier.words_path.as_os_str().is_empty() {
+            bail!("fallback_tier.words_path must not be empty");
+        }
+        if !tier.tier_mass_share.is_finite()
+            || tier.tier_mass_share <= 0.0
+            || tier.tier_mass_share >= 1.0
+        {
+            bail!("fallback_tier.tier_mass_share must be finite and strictly between zero and one");
+        }
+    }
     for (word, weight) in &config.manual_weights {
         if word.len() != 5 || !word.bytes().all(|byte| byte.is_ascii_lowercase()) {
             bail!("manual weight key must be a normalized five-letter word: {word}");

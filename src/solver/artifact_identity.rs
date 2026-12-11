@@ -80,6 +80,11 @@ impl Solver {
             .field(self.variant.label().as_bytes())
             .field(as_of.to_string().as_bytes())
             .field(config_toml.as_bytes());
+        if self.config.fallback_tier.is_some()
+            && let Some(fingerprint) = &self.fallback_tier_fingerprint
+        {
+            hash.field(fingerprint.as_bytes());
+        }
         for guess in &self.guesses {
             hash.field(guess.as_bytes());
         }

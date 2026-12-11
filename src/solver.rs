@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     config::PriorConfig,
-    data::{NytDailyEntry, ProjectPaths, read_history_jsonl},
+    data::{NytDailyEntry, ProjectPaths, read_history_jsonl, read_word_list},
     experiments::{
         BootstrapConfig, DateRange, EvaluationPlan, ExperimentArtifactMode, GameOutcome,
         PairedDifference, PredictiveConfigProfile, PredictiveExperimentMatrix, PredictiveMetrics,
@@ -1259,6 +1259,8 @@ pub struct SolverData {
     answer_to_guess: Vec<Option<usize>>,
     guess_bytes: Vec<[u8; WORD_LENGTH]>,
     answer_bytes: Vec<[u8; WORD_LENGTH]>,
+    fallback_tier_mask: Option<Vec<bool>>,
+    fallback_tier_fingerprint: Option<String>,
 }
 
 fn word_to_bytes(word: &str) -> [u8; WORD_LENGTH] {
@@ -1302,7 +1304,15 @@ impl SolverData {
             answer_to_guess,
             guess_bytes,
             answer_bytes,
+            fallback_tier_mask: None,
+            fallback_tier_fingerprint: None,
         }
+    }
+
+    fn with_fallback_tier(mut self, mask: Option<Vec<bool>>, fingerprint: Option<String>) -> Self {
+        self.fallback_tier_mask = mask;
+        self.fallback_tier_fingerprint = fingerprint;
+        self
     }
 
     #[cfg(test)]
@@ -1774,18 +1784,24 @@ impl Solver {
             .map(|(index, guess)| (guess.clone(), index))
             .collect::<HashMap<_, _>>();
 
+        let (fallback_tier_mask, fallback_tier_fingerprint) =
+            load_fallback_tier_data(paths, config, &model.answers)?;
+
         Ok(Self {
             config: config.clone(),
             mode,
             variant: model.variant,
-            data: std::sync::Arc::new(crate::solver::SolverData::new(
-                model.guesses,
-                model.answers,
-                model.primary_answer_count,
-                model.history,
-                pattern_table,
-                guess_index,
-            )),
+            data: std::sync::Arc::new(
+                crate::solver::SolverData::new(
+                    model.guesses,
+                    model.answers,
+                    model.primary_answer_count,
+                    model.history,
+                    pattern_table,
+                    guess_index,
+                )
+                .with_fallback_tier(fallback_tier_mask, fallback_tier_fingerprint),
+            ),
             artifact_dir: paths.derived_predictive.clone(),
             session_opener_cache: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
             session_reply_cache: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -1795,6 +1811,49 @@ impl Solver {
             test_fixture: None,
         })
     }
+}
+
+fn load_fallback_tier_data(
+    paths: &ProjectPaths,
+    config: &PriorConfig,
+    answers: &[AnswerRecord],
+) -> Result<(Option<Vec<bool>>, Option<String>)> {
+    let Some(tier) = &config.fallback_tier else {
+        return Ok((None, None));
+    };
+    let path = if tier.words_path.is_absolute() {
+        tier.words_path.clone()
+    } else {
+        paths.root.join(&tier.words_path)
+    };
+    let mut words = read_word_list(&path)
+        .with_context(|| format!("failed to load fallback_tier list {}", path.display()))?;
+    words.sort_unstable();
+    words.dedup();
+    if words.is_empty() {
+        bail!("fallback_tier list {} is empty", path.display());
+    }
+    let mut hash = crate::identity::CanonicalSha256::new("maybe-wordle-fallback-tier-v1");
+    for word in &words {
+        hash.field(word.as_bytes());
+    }
+    let fingerprint = hash.finish_hex();
+    let word_set = words.iter().map(String::as_str).collect::<HashSet<_>>();
+    let mask = answers
+        .iter()
+        .map(|answer| word_set.contains(answer.word.as_str()))
+        .collect::<Vec<_>>();
+    if !answers
+        .iter()
+        .enumerate()
+        .any(|(index, answer)| !answer.in_seed && mask[index])
+    {
+        bail!(
+            "fallback_tier list {} matched no unlisted answers",
+            path.display()
+        );
+    }
+    Ok((Some(mask), Some(fingerprint)))
 }
 
 #[derive(Clone, Debug)]
@@ -2992,6 +3051,86 @@ mod tests {
 
         assert_eq!(state.surviving, vec![1]);
         assert_eq!(state.fallback_surviving, vec![0, 2]);
+    }
+
+    #[test]
+    fn two_tier_fallback_splits_mass_and_preserves_ratio_on_core_exhaustion() {
+        let as_of = NaiveDate::from_ymd_opt(2026, 3, 10).expect("date");
+        // 0: core seed ("cigar"), 1: future history-only in Tier 1 ("humph"),
+        // 2: unlisted Tier 1 ("balsa"), 3..=4: unlisted Tier 2 ("xylyl", "qophs")
+        let mut solver = test_solver(&["cigar", "humph", "balsa", "xylyl", "qophs"]);
+        {
+            let mut data = solver.data_mut();
+            data.primary_answer_count = 2;
+            data.answers[1].in_seed = false;
+            data.answers[1].history_dates =
+                vec![NaiveDate::from_ymd_opt(2026, 3, 15).expect("future date")];
+            data.fallback_tier_mask = Some(vec![false, true, true, false, false]);
+            data.fallback_tier_fingerprint = Some("test-tier-fp".to_string());
+        }
+        solver.config.fallback_prior_mass = 0.2;
+        solver.config.fallback_activation_threshold = 0;
+        solver.config.recovery.mode = RecoveryMode::UniformOverSupport;
+        solver.config.fallback_tier = Some(crate::config::FallbackTierConfig {
+            words_path: std::path::PathBuf::from("tier1.txt"),
+            tier_mass_share: 0.9,
+            preserve_on_core_exhaustion: true,
+        });
+
+        let initial = solver.initial_state(as_of);
+        assert_eq!(initial.surviving, vec![0]);
+        assert_eq!(initial.fallback_surviving, vec![1, 2, 3, 4]);
+        // Equal counts (2 vs 2) with 90/10 share => 9x per-word weight ratio.
+        assert!((initial.recovery_weights[1] - initial.recovery_weights[2]).abs() < 1e-12);
+        assert!((initial.recovery_weights[3] - initial.recovery_weights[4]).abs() < 1e-12);
+        assert!((initial.recovery_weights[1] / initial.recovery_weights[3] - 9.0).abs() < 1e-9);
+        let fallback_sum: f64 = initial
+            .fallback_surviving
+            .iter()
+            .map(|i| initial.recovery_weights[*i])
+            .sum();
+        let expected_fallback_sum = initial.modeled_total_weight * (0.2 / 0.8);
+        assert!((fallback_sum - expected_fallback_sum).abs() < 1e-12);
+
+        // Exhaust core ("cigar") using a pattern that matches none of "cigar" but matches "humph" & "xylyl"?
+        // Guess "cigar" against "humph" gives 00000, which also matches "xylyl" (no c,i,g,a,r).
+        let mut exhausted = initial.clone();
+        solver
+            .apply_feedback(&mut exhausted, "cigar", score_guess("cigar", "humph"))
+            .expect("exhaust core into two-tier fallback");
+        assert!(exhausted.fallback_active);
+        assert!(exhausted.surviving.contains(&1));
+        assert!(exhausted.surviving.contains(&3));
+        assert!(!exhausted.surviving.contains(&0));
+        assert!((exhausted.total_weight - 1.0).abs() < 1e-12);
+        assert!((exhausted.weights[1] / exhausted.weights[3] - 9.0).abs() < 1e-9);
+
+        // With preserve_on_core_exhaustion = false, UniformOverSupport flattens the survivors.
+        solver
+            .config
+            .fallback_tier
+            .as_mut()
+            .expect("tier")
+            .preserve_on_core_exhaustion = false;
+        let mut flattened = initial;
+        solver
+            .apply_feedback(&mut flattened, "cigar", score_guess("cigar", "humph"))
+            .expect("exhaust core flattened");
+        assert!((flattened.weights[1] - flattened.weights[3]).abs() < 1e-12);
+
+        // Fixed-belief freezing also respects the two-tier tail weights.
+        solver
+            .config
+            .fallback_tier
+            .as_mut()
+            .expect("tier")
+            .preserve_on_core_exhaustion = true;
+        let frozen = solver
+            .fixed_posterior_state(as_of)
+            .expect("fixed posterior");
+        assert!((frozen.weights[1] / frozen.weights[3] - 9.0).abs() < 1e-9);
+        let tail_total: f64 = [1, 2, 3, 4].iter().map(|i| frozen.weights[*i]).sum();
+        assert!((tail_total - 0.2).abs() < 1e-12);
     }
 
     #[test]
