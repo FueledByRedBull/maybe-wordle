@@ -276,66 +276,111 @@ impl SetupApp {
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::default()
-                    .fill(Color32::from_rgb(246, 240, 232))
+                    .fill(theme::CANVAS_BG)
                     .inner_margin(32.0),
             )
             .show(ui, |ui| {
-                ui.vertical_centered(|ui| {
-                    ui.add_space(28.0);
-                    ui.label(
-                        RichText::new("MAYBE / WORDLE")
-                            .monospace()
-                            .size(13.0)
-                            .color(Color32::from_rgb(171, 73, 43)),
-                    );
-                    ui.heading(
-                        RichText::new("Prepare the predictive desk")
-                            .size(34.0)
-                            .color(Color32::from_rgb(42, 49, 43)),
-                    );
-                    ui.label(
-                        RichText::new(
-                            "The app opens even when derived data is missing. Sync public history or rebuild from files already on this machine.",
-                        )
-                        .color(Color32::from_rgb(92, 72, 54)),
-                    );
-                    ui.add_space(24.0);
-                });
-                egui::Frame::group(ui.style())
-                    .fill(Color32::from_rgb(255, 252, 247))
-                    .inner_margin(24.0)
-                    .show(ui, |ui| {
-                        ui.label(RichText::new("SETUP STATUS").monospace().strong());
-                        ui.label(&self.progress);
-                        if !self.error.is_empty() {
-                            ui.add_space(8.0);
-                            ui.colored_label(Color32::from_rgb(150, 45, 45), &self.error);
-                        }
-                        ui.add_space(16.0);
-                        ui.horizontal_wrapped(|ui| {
-                            for action in [
-                                SetupAction::SyncAndBuild,
-                                SetupAction::BuildLocal,
-                                SetupAction::RetryLoad,
-                            ] {
-                                if ui
-                                    .add_enabled(!self.running, egui::Button::new(action.label()))
-                                    .clicked()
-                                {
-                                    self.start(action);
+                let card_w = ui.available_width().min(560.0);
+                let side_pad = ((ui.available_width() - card_w) * 0.5).max(0.0);
+                ui.add_space(36.0);
+                ui.horizontal(|ui| {
+                    if side_pad > 0.0 {
+                        ui.add_space(side_pad);
+                    }
+                    ui.vertical(|ui| {
+                        ui.set_width(card_w);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            theme::paint_brand_mark(ui);
+                            ui.label(theme::bold_text(
+                                ui,
+                                "Maybe Wordle",
+                                18.0,
+                                theme::INK_PRIMARY,
+                            ));
+                        });
+                        ui.add_space(8.0);
+                        ui.label(theme::bold_text(
+                                ui,
+                            "Prepare the workspace",
+                            24.0,
+                            theme::INK_PRIMARY,
+                        ));
+                        ui.add_space(4.0);
+                        ui.label(theme::body_text(
+                            "Sync public NYT Wordle history or build the local model from files already on this machine.",
+                            13.5,
+                            theme::INK_SECONDARY,
+                        ));
+                        ui.add_space(18.0);
+                        theme::card_frame().show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                if self.running {
+                                    ui.spinner();
                                 }
+                                ui.label(theme::semibold_text(
+                                    ui,
+                                    "Setup status",
+                                    14.5,
+                                    theme::INK_PRIMARY,
+                                ));
+                            });
+                            ui.add_space(6.0);
+                            ui.label(theme::body_text(&self.progress, 13.0, theme::INK_SECONDARY));
+                            if !self.error.is_empty() {
+                                ui.add_space(8.0);
+                                ui.label(theme::body_text(&self.error, 12.5, theme::DANGER));
                             }
-                            if ui
-                                .add_enabled(self.running, egui::Button::new("Cancel"))
+                            ui.add_space(16.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+                                for (index, action) in [
+                                    SetupAction::SyncAndBuild,
+                                    SetupAction::BuildLocal,
+                                    SetupAction::RetryLoad,
+                                ]
+                                .into_iter()
+                                .enumerate()
+                                {
+                                    let clicked = if index == 0 {
+                                        theme::primary_button(
+                                            ui,
+                                            action.label(),
+                                            !self.running,
+                                            egui::vec2(0.0, 34.0),
+                                        )
+                                        .clicked()
+                                    } else {
+                                        theme::secondary_button(
+                                            ui,
+                                            action.label(),
+                                            !self.running,
+                                            egui::vec2(0.0, 34.0),
+                                        )
+                                        .clicked()
+                                    };
+                                    if clicked {
+                                        self.start(action);
+                                    }
+                                }
+                                if theme::secondary_button(
+                                    ui,
+                                    "Cancel",
+                                    self.running,
+                                    egui::vec2(76.0, 34.0),
+                                )
                                 .clicked()
-                            {
-                                self.cancel_requested.store(true, Ordering::Release);
-                                self.progress =
-                                    "Cancellation requested; finishing the current file or request…"
-                                        .to_string();
-                            }
+                                {
+                                    self.cancel_requested.store(true, Ordering::Release);
+                                    self.progress =
+                                        "Cancellation requested; finishing the current file or request..."
+                                            .to_string();
+                                }
+                            });
                         });
                     });
+                });
             });
         completed
     }
