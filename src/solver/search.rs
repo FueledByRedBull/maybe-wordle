@@ -190,11 +190,32 @@ impl Solver {
             .map(|context| known_absent_letter_mask(context.observations))
             .unwrap_or(0);
         let base_metrics_started = search_timing.as_ref().map(|_| Instant::now());
-        let mut metrics = self.score_guess_metrics_for_subset_controlled(
-            &state.surviving,
-            &state.weights,
-            cancelled,
-        )?;
+        let packed_patterns =
+            PackedSubsetPatterns::build(self, &state.surviving, &state.weights, cancelled)?;
+        let all_packed_slots = packed_patterns
+            .as_ref()
+            .map(|packed| (0..packed.len() as u16).collect::<Vec<_>>());
+        let mut metrics = if let (Some(packed), Some(slots)) =
+            (packed_patterns.as_ref(), all_packed_slots.as_deref())
+        {
+            let mut out = Vec::with_capacity(self.guesses.len());
+            let mut posterior_buf = Vec::new();
+            self.score_guess_metrics_for_packed_subset_into(
+                packed,
+                slots,
+                true,
+                &mut out,
+                &mut posterior_buf,
+                cancelled,
+            )?;
+            out
+        } else {
+            self.score_guess_metrics_for_subset_controlled(
+                &state.surviving,
+                &state.weights,
+                cancelled,
+            )?
+        };
         if let (Some(timing), Some(started)) = (search_timing.as_mut(), base_metrics_started) {
             timing.base_metrics = started.elapsed();
         }
@@ -359,28 +380,42 @@ impl Solver {
             if let Some(timing) = search_timing.as_mut() {
                 timing.lookahead_root_count = root_candidate_count;
             }
-            let mut exact_memo = PredictiveMemoMap::default();
-            let mut exact_scratch = ExactSearchScratch::new();
-            let mut lookahead_memo = PredictiveMemoMap::default();
             let mut lookahead_costs = vec![None; self.guesses.len()];
 
-            for guess_index in root_candidates {
-                check_predictive_search_cancelled(cancelled)?;
-                let context = LookaheadCostContext {
-                    subset: &state.surviving,
-                    weights: &state.weights,
-                    expanded: assessment.dangerous_lookahead,
-                    exact_memo: &mut exact_memo,
-                    exact_scratch: &mut exact_scratch,
-                    lookahead_memo: &mut lookahead_memo,
-                };
-                let cost = self.lookahead_cost_for_guess_controlled(
-                    guess_index,
-                    context,
-                    search_timing.as_mut().map(|timing| &mut *timing),
+            if let (Some(packed), Some(slots)) =
+                (packed_patterns.as_ref(), all_packed_slots.as_deref())
+                && search_timing.is_none()
+            {
+                self.evaluate_lookahead_roots_packed_controlled(
+                    packed,
+                    slots,
+                    &root_candidates,
+                    assessment.dangerous_lookahead,
+                    &mut lookahead_costs,
                     cancelled,
                 )?;
-                lookahead_costs[guess_index] = Some(cost);
+            } else {
+                let mut exact_memo = PredictiveMemoMap::default();
+                let mut exact_scratch = ExactSearchScratch::new();
+                let mut lookahead_memo = PredictiveMemoMap::default();
+                for guess_index in root_candidates {
+                    check_predictive_search_cancelled(cancelled)?;
+                    let context = LookaheadCostContext {
+                        subset: &state.surviving,
+                        weights: &state.weights,
+                        expanded: assessment.dangerous_lookahead,
+                        exact_memo: &mut exact_memo,
+                        exact_scratch: &mut exact_scratch,
+                        lookahead_memo: &mut lookahead_memo,
+                    };
+                    let cost = self.lookahead_cost_for_guess_controlled(
+                        guess_index,
+                        context,
+                        search_timing.as_mut().map(|timing| &mut *timing),
+                        cancelled,
+                    )?;
+                    lookahead_costs[guess_index] = Some(cost);
+                }
             }
             if let (Some(timing), Some(started)) = (search_timing.as_mut(), root_started) {
                 timing.lookahead_root = started.elapsed();
@@ -425,75 +460,91 @@ impl Solver {
             };
             check_predictive_search_cancelled(cancelled)?;
             root_candidate_count = exact_candidates.len();
-            let mut memo = PredictiveMemoMap::default();
-            let mut exact_scratch = ExactSearchScratch::new();
-            let mut exact_costs = vec![None; self.guesses.len()];
             // Coverage is the primary ranking key when active, so a cost-only
             // bound must not skip any of its candidates.
             let bound_ranked_prefix = three_solve_coverage.is_none()
                 && top > 0
                 && top < exact_candidates.len()
                 && top < metrics.len();
-            let mut ordered_candidates = exact_candidates
-                .into_iter()
-                .map(|guess_index| (guess_index, 0.0))
-                .collect::<Vec<_>>();
-            if bound_ranked_prefix {
-                let (total_weight, _) = validated_subset_mass(&state.surviving, &state.weights)?;
-                for (index, (guess_index, bound)) in ordered_candidates.iter_mut().enumerate() {
-                    if index % 64 == 0 {
-                        check_predictive_search_cancelled(cancelled)?;
+            let (exact_costs, used_candidate_pool) = if let (Some(packed), Some(slots)) =
+                (packed_patterns.as_ref(), all_packed_slots.as_deref())
+            {
+                self.evaluate_exact_roots_packed_controlled(
+                    packed,
+                    slots,
+                    exact_candidates,
+                    bound_ranked_prefix,
+                    top,
+                    cancelled,
+                )?
+            } else {
+                let mut memo = PredictiveMemoMap::default();
+                let mut exact_scratch = ExactSearchScratch::new();
+                let mut exact_costs = vec![None; self.guesses.len()];
+                let mut ordered_candidates = exact_candidates
+                    .into_iter()
+                    .map(|guess_index| (guess_index, 0.0))
+                    .collect::<Vec<_>>();
+                if bound_ranked_prefix {
+                    let (total_weight, _) =
+                        validated_subset_mass(&state.surviving, &state.weights)?;
+                    for (index, (guess_index, bound)) in ordered_candidates.iter_mut().enumerate() {
+                        if index % 64 == 0 {
+                            check_predictive_search_cancelled(cancelled)?;
+                        }
+                        *bound = self.exact_root_cost_lower_bound_with_total(
+                            *guess_index,
+                            &state.surviving,
+                            &state.weights,
+                            total_weight,
+                            &mut exact_scratch.bound,
+                        );
                     }
-                    *bound = self.exact_root_cost_lower_bound_with_total(
-                        *guess_index,
-                        &state.surviving,
-                        &state.weights,
-                        total_weight,
-                        &mut exact_scratch.bound,
-                    );
+                    ordered_candidates.sort_by(|left, right| {
+                        left.1
+                            .total_cmp(&right.1)
+                            .then_with(|| left.0.cmp(&right.0))
+                    });
                 }
-                ordered_candidates.sort_by(|left, right| {
-                    left.1
-                        .total_cmp(&right.1)
-                        .then_with(|| left.0.cmp(&right.0))
-                });
-            }
-            let mut best_exact_costs = Vec::with_capacity(top.min(ordered_candidates.len()));
+                let mut best_exact_costs = Vec::with_capacity(top.min(ordered_candidates.len()));
 
-            for (guess_index, lower_bound) in ordered_candidates {
-                check_predictive_search_cancelled(cancelled)?;
-                if bound_ranked_prefix
-                    && best_exact_costs.len() == top
-                    && lower_bound > best_exact_costs[top - 1] + 1e-10
-                {
-                    break;
-                }
-                let root_bound = if bound_ranked_prefix && best_exact_costs.len() == top {
-                    best_exact_costs[top - 1] + 1e-9
-                } else {
-                    f64::INFINITY
-                };
-                let context = ExactCostContext {
-                    subset: &state.surviving,
-                    weights: &state.weights,
-                    memo: &mut memo,
-                    best_bound: root_bound,
-                    scratch: &mut exact_scratch,
-                    depth: 0,
-                };
-                let cost = self.exact_cost_for_guess_controlled(guess_index, context, cancelled)?;
-                if !root_bound.is_finite() || cost < root_bound {
-                    exact_costs[guess_index] = Some(cost);
-                    if bound_ranked_prefix {
-                        best_exact_costs.push(cost);
-                        best_exact_costs.sort_by(f64::total_cmp);
-                        best_exact_costs.truncate(top);
+                for (guess_index, lower_bound) in ordered_candidates {
+                    check_predictive_search_cancelled(cancelled)?;
+                    if bound_ranked_prefix
+                        && best_exact_costs.len() == top
+                        && lower_bound > best_exact_costs[top - 1] + 1e-10
+                    {
+                        break;
+                    }
+                    let root_bound = if bound_ranked_prefix && best_exact_costs.len() == top {
+                        best_exact_costs[top - 1] + 1e-9
+                    } else {
+                        f64::INFINITY
+                    };
+                    let context = ExactCostContext {
+                        subset: &state.surviving,
+                        weights: &state.weights,
+                        memo: &mut memo,
+                        best_bound: root_bound,
+                        scratch: &mut exact_scratch,
+                        depth: 0,
+                    };
+                    let cost =
+                        self.exact_cost_for_guess_controlled(guess_index, context, cancelled)?;
+                    if !root_bound.is_finite() || cost < root_bound {
+                        exact_costs[guess_index] = Some(cost);
+                        if bound_ranked_prefix {
+                            best_exact_costs.push(cost);
+                            best_exact_costs.sort_by(f64::total_cmp);
+                            best_exact_costs.truncate(top);
+                        }
                     }
                 }
-            }
+                (exact_costs, exact_scratch.used_candidate_pool)
+            };
 
             roots_evaluated = exact_costs.iter().filter(|cost| cost.is_some()).count();
-            exact_actions = !exact_scratch.used_candidate_pool;
+            exact_actions = !used_candidate_pool;
             partial_sort_prefix(&mut metrics, top, |left, right| {
                 let left_cost = exact_costs[left.guess_index];
                 let right_cost = exact_costs[right.guess_index];
@@ -531,74 +582,89 @@ impl Solver {
             );
             check_predictive_search_cancelled(cancelled)?;
             root_candidate_count = exact_candidates.len();
-            let mut memo = PredictiveMemoMap::default();
-            let mut exact_scratch = ExactSearchScratch::new();
-            let mut exact_costs = vec![None; self.guesses.len()];
-
             let bound_ranked_prefix = three_solve_coverage.is_none()
                 && top > 0
                 && top < exact_candidates.len()
                 && top < metrics.len();
-            let mut ordered_candidates = exact_candidates
-                .into_iter()
-                .map(|guess_index| (guess_index, 0.0))
-                .collect::<Vec<_>>();
-            if bound_ranked_prefix {
-                let (total_weight, _) = validated_subset_mass(&state.surviving, &state.weights)?;
-                for (index, (guess_index, bound)) in ordered_candidates.iter_mut().enumerate() {
-                    if index % 64 == 0 {
-                        check_predictive_search_cancelled(cancelled)?;
+            let (exact_costs, used_candidate_pool) = if let (Some(packed), Some(slots)) =
+                (packed_patterns.as_ref(), all_packed_slots.as_deref())
+            {
+                self.evaluate_exact_roots_packed_controlled(
+                    packed,
+                    slots,
+                    exact_candidates,
+                    bound_ranked_prefix,
+                    top,
+                    cancelled,
+                )?
+            } else {
+                let mut memo = PredictiveMemoMap::default();
+                let mut exact_scratch = ExactSearchScratch::new();
+                let mut exact_costs = vec![None; self.guesses.len()];
+                let mut ordered_candidates = exact_candidates
+                    .into_iter()
+                    .map(|guess_index| (guess_index, 0.0))
+                    .collect::<Vec<_>>();
+                if bound_ranked_prefix {
+                    let (total_weight, _) =
+                        validated_subset_mass(&state.surviving, &state.weights)?;
+                    for (index, (guess_index, bound)) in ordered_candidates.iter_mut().enumerate() {
+                        if index % 64 == 0 {
+                            check_predictive_search_cancelled(cancelled)?;
+                        }
+                        *bound = self.exact_root_cost_lower_bound_with_total(
+                            *guess_index,
+                            &state.surviving,
+                            &state.weights,
+                            total_weight,
+                            &mut exact_scratch.bound,
+                        );
                     }
-                    *bound = self.exact_root_cost_lower_bound_with_total(
-                        *guess_index,
-                        &state.surviving,
-                        &state.weights,
-                        total_weight,
-                        &mut exact_scratch.bound,
-                    );
+                    ordered_candidates.sort_by(|left, right| {
+                        left.1
+                            .total_cmp(&right.1)
+                            .then_with(|| left.0.cmp(&right.0))
+                    });
                 }
-                ordered_candidates.sort_by(|left, right| {
-                    left.1
-                        .total_cmp(&right.1)
-                        .then_with(|| left.0.cmp(&right.0))
-                });
-            }
-            let mut best_exact_costs = Vec::with_capacity(top.min(ordered_candidates.len()));
+                let mut best_exact_costs = Vec::with_capacity(top.min(ordered_candidates.len()));
 
-            for (guess_index, lower_bound) in ordered_candidates {
-                check_predictive_search_cancelled(cancelled)?;
-                if bound_ranked_prefix
-                    && best_exact_costs.len() == top
-                    && lower_bound > best_exact_costs[top - 1] + 1e-10
-                {
-                    break;
-                }
-                let root_bound = if bound_ranked_prefix && best_exact_costs.len() == top {
-                    best_exact_costs[top - 1] + 1e-9
-                } else {
-                    f64::INFINITY
-                };
-                let context = ExactCostContext {
-                    subset: &state.surviving,
-                    weights: &state.weights,
-                    memo: &mut memo,
-                    best_bound: root_bound,
-                    scratch: &mut exact_scratch,
-                    depth: 0,
-                };
-                let cost = self.exact_cost_for_guess_controlled(guess_index, context, cancelled)?;
-                if !root_bound.is_finite() || cost < root_bound {
-                    exact_costs[guess_index] = Some(cost);
-                    if bound_ranked_prefix {
-                        best_exact_costs.push(cost);
-                        best_exact_costs.sort_by(f64::total_cmp);
-                        best_exact_costs.truncate(top);
+                for (guess_index, lower_bound) in ordered_candidates {
+                    check_predictive_search_cancelled(cancelled)?;
+                    if bound_ranked_prefix
+                        && best_exact_costs.len() == top
+                        && lower_bound > best_exact_costs[top - 1] + 1e-10
+                    {
+                        break;
+                    }
+                    let root_bound = if bound_ranked_prefix && best_exact_costs.len() == top {
+                        best_exact_costs[top - 1] + 1e-9
+                    } else {
+                        f64::INFINITY
+                    };
+                    let context = ExactCostContext {
+                        subset: &state.surviving,
+                        weights: &state.weights,
+                        memo: &mut memo,
+                        best_bound: root_bound,
+                        scratch: &mut exact_scratch,
+                        depth: 0,
+                    };
+                    let cost =
+                        self.exact_cost_for_guess_controlled(guess_index, context, cancelled)?;
+                    if !root_bound.is_finite() || cost < root_bound {
+                        exact_costs[guess_index] = Some(cost);
+                        if bound_ranked_prefix {
+                            best_exact_costs.push(cost);
+                            best_exact_costs.sort_by(f64::total_cmp);
+                            best_exact_costs.truncate(top);
+                        }
                     }
                 }
-            }
+                (exact_costs, exact_scratch.used_candidate_pool)
+            };
 
             roots_evaluated = exact_costs.iter().filter(|cost| cost.is_some()).count();
-            exact_actions = !exact_scratch.used_candidate_pool;
+            exact_actions = !used_candidate_pool;
             partial_sort_prefix(&mut metrics, top, |left, right| {
                 let left_cost = exact_costs[left.guess_index];
                 let right_cost = exact_costs[right.guess_index];
@@ -2180,6 +2246,907 @@ impl Solver {
         Ok(selected)
     }
 
+    fn exact_root_cost_lower_bound_packed(
+        packed: &PackedSubsetPatterns,
+        guess_index: usize,
+        subset: &[u16],
+        total_weight: f64,
+        scratch: &mut ExactBoundScratch,
+    ) -> f64 {
+        scratch.reset();
+        let row = packed.row(guess_index);
+        for &slot in subset {
+            let s = slot as usize;
+            let weight = packed.local_weights[s];
+            if weight == 0.0 {
+                continue;
+            }
+            let pattern = row[s] as usize;
+            if scratch.masses[pattern] == 0.0 {
+                scratch.touched_patterns.push(pattern as u8);
+            }
+            scratch.masses[pattern] += weight;
+            scratch.largest_weights[pattern] = scratch.largest_weights[pattern].max(weight);
+        }
+        let mut remaining_cost = 0.0;
+        for &pattern in &scratch.touched_patterns {
+            if pattern == ALL_GREEN_PATTERN {
+                continue;
+            }
+            let idx = pattern as usize;
+            let mass = scratch.masses[idx];
+            remaining_cost +=
+                mass / total_weight + (mass - scratch.largest_weights[idx]) / total_weight;
+        }
+        1.0 + remaining_cost
+    }
+
+    fn small_subset_signature_packed(
+        packed: &PackedSubsetPatterns,
+        guess_index: usize,
+        subset: &[u16],
+    ) -> [u8; EXACT_SUBSET_INLINE_CAPACITY] {
+        let mut signature = [0u8; EXACT_SUBSET_INLINE_CAPACITY];
+        let row = packed.row(guess_index);
+        for (slot_out, &slot) in signature.iter_mut().zip(subset.iter()) {
+            *slot_out = row[slot as usize];
+        }
+        signature
+    }
+
+    pub(super) fn evaluate_exact_roots_packed_controlled(
+        &self,
+        packed: &PackedSubsetPatterns,
+        root_slots: &[u16],
+        exact_candidates: Vec<usize>,
+        bound_ranked_prefix: bool,
+        top: usize,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<(Vec<Option<f64>>, bool)> {
+        let mut memo = PredictiveMemoMap::default();
+        let mut exact_scratch = PackedExactScratch::new();
+        let mut exact_costs = vec![None; self.guesses.len()];
+        let mut ordered_candidates = exact_candidates
+            .into_iter()
+            .map(|guess_index| (guess_index, 0.0))
+            .collect::<Vec<_>>();
+        if bound_ranked_prefix {
+            let (total_weight, _) =
+                validated_packed_subset_mass(root_slots, &packed.local_weights)?;
+            if ordered_candidates.len() >= 256 {
+                let was_cancelled = std::sync::atomic::AtomicBool::new(false);
+                ordered_candidates.par_iter_mut().enumerate().for_each_init(
+                    ExactBoundScratch::new,
+                    |bound_scratch, (index, entry)| {
+                        if index % 64 == 0 && cancelled() {
+                            was_cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+                            return;
+                        }
+                        if was_cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+                            return;
+                        }
+                        entry.1 = Self::exact_root_cost_lower_bound_packed(
+                            packed,
+                            entry.0,
+                            root_slots,
+                            total_weight,
+                            bound_scratch,
+                        );
+                    },
+                );
+                if was_cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+                    bail!("predictive search cancelled");
+                }
+            } else {
+                for (index, (guess_index, bound)) in ordered_candidates.iter_mut().enumerate() {
+                    if index % 64 == 0 {
+                        check_predictive_search_cancelled(cancelled)?;
+                    }
+                    *bound = Self::exact_root_cost_lower_bound_packed(
+                        packed,
+                        *guess_index,
+                        root_slots,
+                        total_weight,
+                        &mut exact_scratch.bound,
+                    );
+                }
+            }
+            ordered_candidates.sort_by(|left, right| {
+                left.1
+                    .total_cmp(&right.1)
+                    .then_with(|| left.0.cmp(&right.0))
+            });
+        }
+        let mut best_exact_costs = Vec::with_capacity(top.min(ordered_candidates.len()));
+
+        for (guess_index, lower_bound) in ordered_candidates {
+            check_predictive_search_cancelled(cancelled)?;
+            if bound_ranked_prefix
+                && best_exact_costs.len() == top
+                && lower_bound > best_exact_costs[top - 1] + 1e-10
+            {
+                break;
+            }
+            let root_bound = if bound_ranked_prefix && best_exact_costs.len() == top {
+                best_exact_costs[top - 1] + 1e-9
+            } else {
+                f64::INFINITY
+            };
+            let cost = self.exact_cost_for_guess_packed_controlled(
+                packed,
+                guess_index,
+                root_slots,
+                &mut memo,
+                root_bound,
+                &mut exact_scratch,
+                0,
+                false,
+                cancelled,
+            )?;
+            if !root_bound.is_finite() || cost < root_bound {
+                exact_costs[guess_index] = Some(cost);
+                if bound_ranked_prefix {
+                    best_exact_costs.push(cost);
+                    best_exact_costs.sort_by(f64::total_cmp);
+                    best_exact_costs.truncate(top);
+                }
+            }
+        }
+        Ok((exact_costs, exact_scratch.used_candidate_pool))
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "packed recursion keeps explicit state without heap allocations"
+    )]
+    fn exact_cost_for_guess_packed_controlled(
+        &self,
+        packed: &PackedSubsetPatterns,
+        guess_index: usize,
+        subset: &[u16],
+        memo: &mut PredictiveMemoMap<ExactSubsetKey, f64>,
+        best_bound: f64,
+        scratch: &mut PackedExactScratch,
+        depth: usize,
+        in_parallel: bool,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<f64> {
+        check_predictive_search_cancelled(cancelled)?;
+        if subset.is_empty() {
+            return Ok(0.0);
+        }
+        if subset.len() == 1 && packed.local_guess[subset[0] as usize] == Some(guess_index) {
+            return Ok(1.0);
+        }
+
+        let (total_weight, _) = validated_packed_subset_mass(subset, &packed.local_weights)?;
+        let mut ordered_patterns = [0u8; PATTERN_SPACE];
+        let mut branch_lbs = [0.0_f64; PATTERN_SPACE];
+        let mut remaining_lb = 0.0_f64;
+        let ordered_len = {
+            let frame = scratch.frame_mut(depth);
+            frame.partition(packed.row(guess_index), &packed.local_weights, subset);
+            let len = frame.touched_patterns.len();
+            ordered_patterns[..len].copy_from_slice(&frame.touched_patterns);
+            let masses = &frame.masses;
+            ordered_patterns[..len]
+                .sort_by(|left, right| masses[*right as usize].total_cmp(&masses[*left as usize]));
+            for &pattern in &ordered_patterns[..len] {
+                if pattern == ALL_GREEN_PATTERN {
+                    continue;
+                }
+                let idx = pattern as usize;
+                let mass = frame.masses[idx];
+                if mass > 0.0 {
+                    let lb =
+                        mass / total_weight + (mass - frame.largest_weights[idx]) / total_weight;
+                    branch_lbs[idx] = lb;
+                    remaining_lb += lb;
+                }
+            }
+            len
+        };
+
+        if best_bound.is_finite() && 1.0 + remaining_lb > best_bound + 1e-10 {
+            return Ok(1.0 + remaining_lb);
+        }
+
+        // At depth 0 with no finite cutoff (first `top` roots), child buckets are independent.
+        // Evaluate uncached non-trivial buckets in parallel and merge their memos back.
+        if depth == 0 && !best_bound.is_finite() && !in_parallel {
+            let mut uncached_jobs: Vec<(ExactSubsetKey, Vec<u16>)> = Vec::new();
+            let mut uncached_total_len = 0usize;
+            {
+                let frame = &scratch.frames[0];
+                for &pattern in &ordered_patterns[..ordered_len] {
+                    if pattern == ALL_GREEN_PATTERN {
+                        continue;
+                    }
+                    let idx = pattern as usize;
+                    if frame.masses[idx] == 0.0 {
+                        continue;
+                    }
+                    let bucket = frame.bucket_slots(pattern);
+                    if bucket.len() <= 2 || bucket.len() == subset.len() {
+                        continue;
+                    }
+                    let key = ExactSubsetKey::from_sorted_u16(bucket);
+                    if !memo.contains_key(&key) {
+                        uncached_total_len += bucket.len();
+                        uncached_jobs.push((key, bucket.to_vec()));
+                    }
+                }
+            }
+            if uncached_jobs.len() >= 2 && uncached_total_len >= 6 {
+                let parallel_results: Vec<Result<(PredictiveMemoMap<ExactSubsetKey, f64>, bool)>> =
+                    uncached_jobs
+                        .into_par_iter()
+                        .fold(
+                            || Ok((PackedExactScratch::new(), PredictiveMemoMap::default())),
+                            |acc, (key, child_slots)| {
+                                let (mut worker_scratch, mut worker_memo) = acc?;
+                                let child_cost = self.exact_best_cost_packed_controlled(
+                                    packed,
+                                    &child_slots,
+                                    &mut worker_memo,
+                                    &mut worker_scratch,
+                                    1,
+                                    true,
+                                    cancelled,
+                                )?;
+                                worker_memo.insert(key, child_cost);
+                                Ok((worker_scratch, worker_memo))
+                            },
+                        )
+                        .map(|res| res.map(|(ws, wm)| (wm, ws.used_candidate_pool)))
+                        .collect();
+                for item in parallel_results {
+                    let (worker_memo, used_pool) = item?;
+                    scratch.used_candidate_pool |= used_pool;
+                    for (k, v) in worker_memo {
+                        memo.entry(k).or_insert(v);
+                    }
+                }
+            }
+        }
+
+        let mut cost = 1.0;
+        let mut stack_child = [0u16; 64];
+        for pattern in ordered_patterns[..ordered_len].iter().copied() {
+            check_predictive_search_cancelled(cancelled)?;
+            let idx = pattern as usize;
+            let mass = scratch.frames[depth].masses[idx];
+            if mass == 0.0 {
+                continue;
+            }
+            remaining_lb = (remaining_lb - branch_lbs[idx]).max(0.0);
+            let branch_probability = mass / total_weight;
+            let child_len = scratch.frames[depth].counts[idx] as usize;
+            let child_cost = if pattern == ALL_GREEN_PATTERN {
+                0.0
+            } else if child_len == 1 {
+                1.0
+            } else if child_len == subset.len()
+                && scratch.frames[depth].bucket_slots(pattern) == subset
+            {
+                f64::INFINITY
+            } else if child_len <= stack_child.len() {
+                stack_child[..child_len]
+                    .copy_from_slice(scratch.frames[depth].bucket_slots(pattern));
+                self.exact_best_cost_packed_controlled(
+                    packed,
+                    &stack_child[..child_len],
+                    memo,
+                    scratch,
+                    depth + 1,
+                    in_parallel,
+                    cancelled,
+                )?
+            } else {
+                let heap_child = scratch.frames[depth].bucket_slots(pattern).to_vec();
+                self.exact_best_cost_packed_controlled(
+                    packed,
+                    &heap_child,
+                    memo,
+                    scratch,
+                    depth + 1,
+                    in_parallel,
+                    cancelled,
+                )?
+            };
+            cost += branch_probability * child_cost;
+            if cost >= best_bound {
+                return Ok(cost);
+            }
+            if best_bound.is_finite() && cost + remaining_lb > best_bound + 1e-10 {
+                return Ok(cost + remaining_lb);
+            }
+        }
+
+        check_predictive_search_cancelled(cancelled)?;
+        Ok(cost)
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "packed recursion keeps explicit state without heap allocations"
+    )]
+    fn exact_best_cost_packed_controlled(
+        &self,
+        packed: &PackedSubsetPatterns,
+        subset: &[u16],
+        memo: &mut PredictiveMemoMap<ExactSubsetKey, f64>,
+        scratch: &mut PackedExactScratch,
+        depth: usize,
+        in_parallel: bool,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<f64> {
+        check_predictive_search_cancelled(cancelled)?;
+        if subset.is_empty() {
+            return Ok(0.0);
+        }
+        if subset.len() == 1 {
+            return Ok(1.0);
+        }
+
+        let (total_weight, largest_weight) =
+            validated_packed_subset_mass(subset, &packed.local_weights)?;
+        if subset.len() == 2 {
+            let s0 = subset[0] as usize;
+            let s1 = subset[1] as usize;
+            let w0 = packed.local_weights[s0];
+            let w1 = packed.local_weights[s1];
+            let (heaviest, other_weight) = if w0 >= w1 { (s0, w1) } else { (s1, w0) };
+            if packed.local_guess[heaviest].is_some() {
+                return Ok(if other_weight > 0.0 {
+                    1.0 + (other_weight / total_weight)
+                } else {
+                    1.0
+                });
+            }
+        }
+
+        let key = ExactSubsetKey::from_sorted_u16(subset);
+        if let Some(cached) = memo.get(&key) {
+            return Ok(*cached);
+        }
+
+        let suggestion_mode = exact_suggestion_mode(&self.config, subset.len());
+        let lower_bound = 1.0 + ((total_weight - largest_weight) / total_weight);
+
+        let mut best_cost = f64::INFINITY;
+        match suggestion_mode {
+            Some(ExactSuggestionMode::Exhaustive) => {
+                let dedup_signatures = subset.len() <= EXACT_SUBSET_INLINE_CAPACITY;
+                let mut seen_signatures = if dedup_signatures {
+                    Some(scratch.take_level_signatures(depth))
+                } else {
+                    None
+                };
+
+                let mut answer_guesses = [(0.0_f64, 0usize); EXACT_SUBSET_INLINE_CAPACITY];
+                let mut answer_guess_len = 0usize;
+                let mut overflow_answer_guesses = Vec::new();
+                for &slot in subset {
+                    let s = slot as usize;
+                    let weight = packed.local_weights[s];
+                    if weight <= 0.0 {
+                        continue;
+                    }
+                    let Some(guess_index) = packed.local_guess[s] else {
+                        continue;
+                    };
+                    if answer_guess_len < EXACT_SUBSET_INLINE_CAPACITY {
+                        answer_guesses[answer_guess_len] = (weight, guess_index);
+                        answer_guess_len += 1;
+                    } else {
+                        overflow_answer_guesses.push((weight, guess_index));
+                    }
+                }
+                let mut proven_optimal = false;
+                let try_answer_slice = |pairs: &mut [(f64, usize)]| {
+                    pairs.sort_by(|left, right| {
+                        right
+                            .0
+                            .total_cmp(&left.0)
+                            .then_with(|| left.1.cmp(&right.1))
+                    });
+                };
+                if overflow_answer_guesses.is_empty() {
+                    try_answer_slice(&mut answer_guesses[..answer_guess_len]);
+                } else {
+                    overflow_answer_guesses.extend_from_slice(&answer_guesses[..answer_guess_len]);
+                    try_answer_slice(&mut overflow_answer_guesses);
+                }
+                let seeded_answers: &[(f64, usize)] = if overflow_answer_guesses.is_empty() {
+                    &answer_guesses[..answer_guess_len]
+                } else {
+                    &overflow_answer_guesses
+                };
+
+                for &(answer_weight, guess_index) in seeded_answers {
+                    check_predictive_search_cancelled(cancelled)?;
+                    let lb = Self::exact_root_cost_lower_bound_packed(
+                        packed,
+                        guess_index,
+                        subset,
+                        total_weight,
+                        &mut scratch.bound,
+                    );
+                    if best_cost.is_finite() && lb > best_cost + 1e-10 {
+                        continue;
+                    }
+                    if let Some(seen) = seen_signatures.as_mut() {
+                        let sig = Self::small_subset_signature_packed(packed, guess_index, subset);
+                        if !seen.insert(sig) {
+                            continue;
+                        }
+                    }
+                    let is_singleton_split = answer_weight == largest_weight
+                        && scratch.bound.touched_patterns.iter().all(|&pattern| {
+                            pattern == ALL_GREEN_PATTERN
+                                || scratch.bound.masses[pattern as usize]
+                                    == scratch.bound.largest_weights[pattern as usize]
+                        });
+                    let cost = self.exact_cost_for_guess_packed_controlled(
+                        packed,
+                        guess_index,
+                        subset,
+                        memo,
+                        best_cost,
+                        scratch,
+                        depth,
+                        in_parallel,
+                        cancelled,
+                    )?;
+                    if cost < best_cost {
+                        best_cost = cost;
+                        if is_singleton_split || best_cost <= lower_bound {
+                            proven_optimal = true;
+                            break;
+                        }
+                    }
+                }
+
+                if !proven_optimal {
+                    let mut candidates = scratch.take_level_candidates(depth);
+                    for guess_index in 0..self.guesses.len() {
+                        if guess_index % 64 == 0 {
+                            check_predictive_search_cancelled(cancelled)?;
+                        }
+                        let lb = Self::exact_root_cost_lower_bound_packed(
+                            packed,
+                            guess_index,
+                            subset,
+                            total_weight,
+                            &mut scratch.bound,
+                        );
+                        if best_cost.is_finite() && lb > best_cost + 1e-10 {
+                            continue;
+                        }
+                        candidates.push((guess_index, lb));
+                    }
+                    candidates.sort_by(|left, right| {
+                        left.1
+                            .total_cmp(&right.1)
+                            .then_with(|| left.0.cmp(&right.0))
+                    });
+
+                    for &(guess_index, lb) in &candidates {
+                        check_predictive_search_cancelled(cancelled)?;
+                        if best_cost.is_finite() && lb > best_cost + 1e-10 {
+                            break;
+                        }
+                        if let Some(seen) = seen_signatures.as_mut() {
+                            let sig =
+                                Self::small_subset_signature_packed(packed, guess_index, subset);
+                            if !seen.insert(sig) {
+                                continue;
+                            }
+                        }
+                        let cost = self.exact_cost_for_guess_packed_controlled(
+                            packed,
+                            guess_index,
+                            subset,
+                            memo,
+                            best_cost,
+                            scratch,
+                            depth,
+                            in_parallel,
+                            cancelled,
+                        )?;
+                        if cost < best_cost {
+                            best_cost = cost;
+                            if best_cost <= lower_bound {
+                                break;
+                            }
+                        }
+                    }
+                    scratch.put_level_candidates(depth, candidates);
+                }
+
+                if let Some(seen) = seen_signatures {
+                    scratch.put_level_signatures(depth, seen);
+                }
+            }
+            Some(ExactSuggestionMode::Pooled) | None => {
+                scratch.used_candidate_pool = true;
+                let scores = self.top_guess_indexes_for_packed_subset_controlled(
+                    packed,
+                    subset,
+                    self.config.exact_candidate_pool,
+                    !in_parallel,
+                    scratch,
+                    cancelled,
+                )?;
+                let mut candidates = scratch.take_level_candidates(depth);
+                for (index, &guess_index) in scores.iter().enumerate() {
+                    if index % 64 == 0 {
+                        check_predictive_search_cancelled(cancelled)?;
+                    }
+                    let lb = Self::exact_root_cost_lower_bound_packed(
+                        packed,
+                        guess_index,
+                        subset,
+                        total_weight,
+                        &mut scratch.bound,
+                    );
+                    candidates.push((guess_index, lb));
+                }
+                candidates.sort_by(|left, right| {
+                    left.1
+                        .total_cmp(&right.1)
+                        .then_with(|| left.0.cmp(&right.0))
+                });
+                for &(guess_index, lb) in &candidates {
+                    check_predictive_search_cancelled(cancelled)?;
+                    if best_cost.is_finite() && lb > best_cost + 1e-10 {
+                        break;
+                    }
+                    let cost = self.exact_cost_for_guess_packed_controlled(
+                        packed,
+                        guess_index,
+                        subset,
+                        memo,
+                        best_cost,
+                        scratch,
+                        depth,
+                        in_parallel,
+                        cancelled,
+                    )?;
+                    if cost < best_cost {
+                        best_cost = cost;
+                        if best_cost <= lower_bound {
+                            break;
+                        }
+                    }
+                }
+                scratch.put_level_candidates(depth, candidates);
+
+                if !best_cost.is_finite() {
+                    let shortlisted = scores.into_iter().collect::<HashSet<_>>();
+                    for guess_index in 0..self.guesses.len() {
+                        check_predictive_search_cancelled(cancelled)?;
+                        if shortlisted.contains(&guess_index) {
+                            continue;
+                        }
+                        if best_cost.is_finite()
+                            && Self::exact_root_cost_lower_bound_packed(
+                                packed,
+                                guess_index,
+                                subset,
+                                total_weight,
+                                &mut scratch.bound,
+                            ) > best_cost + 1e-10
+                        {
+                            continue;
+                        }
+                        let cost = self.exact_cost_for_guess_packed_controlled(
+                            packed,
+                            guess_index,
+                            subset,
+                            memo,
+                            best_cost,
+                            scratch,
+                            depth,
+                            in_parallel,
+                            cancelled,
+                        )?;
+                        if cost < best_cost {
+                            best_cost = cost;
+                            if best_cost <= lower_bound {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !best_cost.is_finite() {
+            bail!(
+                "no valid exact guess found for subset of size {}",
+                subset.len()
+            );
+        }
+        check_predictive_search_cancelled(cancelled)?;
+        memo.insert(key, best_cost);
+        Ok(best_cost)
+    }
+
+    fn top_guess_indexes_for_packed_subset_controlled(
+        &self,
+        packed: &PackedSubsetPatterns,
+        subset: &[u16],
+        count: usize,
+        parallel: bool,
+        scratch: &mut PackedExactScratch,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Vec<usize>> {
+        let mut metrics = std::mem::take(&mut scratch.metrics_buf);
+        let mut posterior_buf = std::mem::take(&mut scratch.posterior_buf);
+        let score_result = self.score_guess_metrics_for_packed_subset_into(
+            packed,
+            subset,
+            parallel,
+            &mut metrics,
+            &mut posterior_buf,
+            cancelled,
+        );
+        scratch.posterior_buf = posterior_buf;
+        if let Err(err) = score_result {
+            scratch.metrics_buf = metrics;
+            return Err(err);
+        }
+        let split_first = subset.len() > self.config.large_state_split_threshold;
+        partial_sort_prefix(&mut metrics, count, |left, right| {
+            compare_guess_metrics_for_state(left, right, &self.guesses, split_first)
+        });
+        let surviving_guess_indexes = subset
+            .iter()
+            .filter_map(|&slot| packed.local_guess[slot as usize])
+            .collect::<rustc_hash::FxHashSet<_>>();
+        let mut selected = Vec::with_capacity(count + surviving_guess_indexes.len());
+        let mut seen = rustc_hash::FxHashSet::default();
+        for metric in metrics.iter().take(count) {
+            if let Err(err) = check_predictive_search_cancelled(cancelled) {
+                scratch.metrics_buf = metrics;
+                return Err(err);
+            }
+            if seen.insert(metric.guess_index) {
+                selected.push(metric.guess_index);
+            }
+        }
+        let mut extra_surviving = metrics
+            .iter()
+            .skip(count)
+            .copied()
+            .filter(|metric| {
+                surviving_guess_indexes.contains(&metric.guess_index)
+                    && !seen.contains(&metric.guess_index)
+            })
+            .collect::<Vec<_>>();
+        extra_surviving.sort_by(|left, right| {
+            compare_guess_metrics_for_state(left, right, &self.guesses, split_first)
+        });
+        for metric in extra_surviving {
+            if let Err(err) = check_predictive_search_cancelled(cancelled) {
+                scratch.metrics_buf = metrics;
+                return Err(err);
+            }
+            if seen.insert(metric.guess_index) {
+                selected.push(metric.guess_index);
+            }
+        }
+        scratch.metrics_buf = metrics;
+        Ok(selected)
+    }
+
+    pub(super) fn evaluate_lookahead_roots_packed_controlled(
+        &self,
+        packed: &PackedSubsetPatterns,
+        root_slots: &[u16],
+        root_candidates: &[usize],
+        expanded: bool,
+        lookahead_costs: &mut [Option<f64>],
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<()> {
+        check_predictive_search_cancelled(cancelled)?;
+        let (total_weight, _) = validated_packed_subset_mass(root_slots, &packed.local_weights)?;
+        struct LookaheadBranch {
+            pattern: u8,
+            probability: f64,
+            child_len: usize,
+            child_key: Option<ExactSubsetKey>,
+        }
+        let mut frame = PackedPartitionFrame::new();
+        let mut root_plans: Vec<(usize, Vec<LookaheadBranch>)> =
+            Vec::with_capacity(root_candidates.len());
+        let mut unique_children: Vec<(ExactSubsetKey, Vec<u16>)> = Vec::new();
+        let mut seen_children = rustc_hash::FxHashSet::default();
+
+        for &guess_index in root_candidates {
+            check_predictive_search_cancelled(cancelled)?;
+            frame.partition(packed.row(guess_index), &packed.local_weights, root_slots);
+            let mut branches = Vec::with_capacity(frame.touched_patterns.len());
+            for &pattern in &frame.touched_patterns {
+                let idx = pattern as usize;
+                let mass = frame.masses[idx];
+                let probability = mass / total_weight;
+                let child_len = frame.counts[idx] as usize;
+                let child_key = if mass == 0.0
+                    || pattern == ALL_GREEN_PATTERN
+                    || child_len <= 1
+                    || child_len == root_slots.len()
+                {
+                    None
+                } else {
+                    let bucket = frame.bucket_slots(pattern);
+                    let key = ExactSubsetKey::from_sorted_u16(bucket);
+                    if seen_children.insert(key.clone()) {
+                        unique_children.push((key.clone(), bucket.to_vec()));
+                    }
+                    Some(key)
+                };
+                branches.push(LookaheadBranch {
+                    pattern,
+                    probability,
+                    child_len,
+                    child_key,
+                });
+            }
+            root_plans.push((guess_index, branches));
+        }
+
+        let evaluated: Result<Vec<(ExactSubsetKey, f64)>> = unique_children
+            .into_par_iter()
+            .map_init(
+                || (PackedExactScratch::new(), PredictiveMemoMap::default()),
+                |(scratch, exact_memo), (key, child_slots)| {
+                    let value = self.lookahead_child_value_packed_controlled(
+                        packed,
+                        &child_slots,
+                        expanded,
+                        exact_memo,
+                        scratch,
+                        cancelled,
+                    )?;
+                    Ok((key, value))
+                },
+            )
+            .collect();
+        let child_values = evaluated?.into_iter().collect::<FxHashMap<_, _>>();
+
+        for (guess_index, branches) in root_plans {
+            check_predictive_search_cancelled(cancelled)?;
+            let mut total_cost = 1.0;
+            let mut worst_child_probability = 0.0_f64;
+            let mut large_bucket_count = 0usize;
+            let mut dangerous_mass_bucket_count = 0usize;
+            let mut non_green_mass_in_large_buckets = 0.0_f64;
+            for branch in branches {
+                let child_value =
+                    if branch.probability == 0.0 || branch.pattern == ALL_GREEN_PATTERN {
+                        0.0
+                    } else if branch.child_len == 1 {
+                        1.0
+                    } else if branch.child_len == root_slots.len() {
+                        f64::INFINITY
+                    } else {
+                        *child_values
+                            .get(branch.child_key.as_ref().expect("child key present"))
+                            .expect("evaluated lookahead child")
+                    };
+                total_cost += branch.probability * child_value;
+                if branch.pattern != ALL_GREEN_PATTERN {
+                    worst_child_probability = worst_child_probability.max(branch.probability);
+                    if branch.child_len >= self.config.trap_size_threshold {
+                        large_bucket_count += 1;
+                        non_green_mass_in_large_buckets += branch.probability;
+                    }
+                    if branch.probability >= self.config.trap_mass_threshold {
+                        dangerous_mass_bucket_count += 1;
+                    }
+                }
+            }
+            lookahead_costs[guess_index] = Some(
+                total_cost
+                    + self.aggregate_lookahead_trap_penalty(
+                        worst_child_probability,
+                        large_bucket_count,
+                        dangerous_mass_bucket_count,
+                        non_green_mass_in_large_buckets,
+                    ),
+            );
+        }
+        Ok(())
+    }
+
+    fn lookahead_child_value_packed_controlled(
+        &self,
+        packed: &PackedSubsetPatterns,
+        subset: &[u16],
+        expanded: bool,
+        exact_memo: &mut PredictiveMemoMap<ExactSubsetKey, f64>,
+        scratch: &mut PackedExactScratch,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<f64> {
+        check_predictive_search_cancelled(cancelled)?;
+        if subset.is_empty() {
+            return Ok(0.0);
+        }
+        if subset.len() <= self.config.exact_exhaustive_threshold {
+            return self.exact_best_cost_packed_controlled(
+                packed, subset, exact_memo, scratch, 1, true, cancelled,
+            );
+        }
+
+        let mut metrics = std::mem::take(&mut scratch.metrics_buf);
+        let mut posterior_buf = std::mem::take(&mut scratch.posterior_buf);
+        let score_result = self.score_guess_metrics_for_packed_subset_into(
+            packed,
+            subset,
+            false,
+            &mut metrics,
+            &mut posterior_buf,
+            cancelled,
+        );
+        scratch.posterior_buf = posterior_buf;
+        if let Err(err) = score_result {
+            scratch.metrics_buf = metrics;
+            return Err(err);
+        }
+        metrics.retain(|metric| reply_guess_makes_progress(metric, subset.len()));
+        if metrics.is_empty() {
+            scratch.metrics_buf = metrics;
+            bail!("bounded lookahead found no progressing reply guess");
+        }
+        let split_first = subset.len() > self.config.large_state_split_threshold;
+        let max_reply_pool = self
+            .lookahead_reply_pool_for_state(subset.len())
+            .max(1)
+            .saturating_add(self.config.danger_reply_pool_bonus);
+        partial_sort_prefix(
+            &mut metrics,
+            max_reply_pool.max(self.config.danger_candidate_window),
+            |left, right| compare_guess_metrics_for_state(left, right, &self.guesses, split_first),
+        );
+        let (total_weight, _) = validated_packed_subset_mass(subset, &packed.local_weights)?;
+        let assessment =
+            self.assess_packed_subset_danger(subset, &packed.local_weights, total_weight, &metrics);
+        let reply_pool = self.lookahead_reply_pool_for_state(subset.len()).max(1)
+            + if expanded || assessment.dangerous_lookahead {
+                self.config.danger_reply_pool_bonus
+            } else {
+                0
+            };
+        let mut best_reply = f64::INFINITY;
+        for metric in metrics.iter().take(reply_pool) {
+            best_reply = best_reply
+                .min(metric.proxy_cost + self.lookahead_reply_penalty(metric, subset.len()));
+        }
+        partial_sort_prefix(&mut metrics, reply_pool, |left, right| {
+            left.worst_non_green_bucket_size
+                .cmp(&right.worst_non_green_bucket_size)
+                .then_with(|| compare_guess_metrics(left, right, &self.guesses))
+        });
+        for metric in metrics.iter().take(reply_pool) {
+            best_reply = best_reply
+                .min(metric.proxy_cost + self.lookahead_reply_penalty(metric, subset.len()));
+        }
+        partial_sort_prefix(&mut metrics, reply_pool, |left, right| {
+            left.largest_non_green_bucket_mass
+                .total_cmp(&right.largest_non_green_bucket_mass)
+                .then_with(|| compare_guess_metrics(left, right, &self.guesses))
+        });
+        for metric in metrics.iter().take(reply_pool) {
+            best_reply = best_reply
+                .min(metric.proxy_cost + self.lookahead_reply_penalty(metric, subset.len()));
+        }
+        scratch.metrics_buf = metrics;
+        check_predictive_search_cancelled(cancelled)?;
+        Ok(best_reply)
+    }
+
     #[cfg(test)]
     pub(super) fn lookahead_cost_for_guess(
         &self,
@@ -2418,6 +3385,25 @@ fn validated_subset_mass(subset: &[usize], weights: &[f64]) -> Result<(f64, f64)
     for answer_index in subset {
         let weight = weights.get(*answer_index).copied().ok_or_else(|| {
             anyhow!("predictive-search answer index {answer_index} is out of range")
+        })?;
+        if !weight.is_finite() || weight < 0.0 {
+            bail!("predictive-search weights must be finite and non-negative");
+        }
+        total_weight += weight;
+        largest_weight = largest_weight.max(weight);
+    }
+    if !total_weight.is_finite() || total_weight <= 0.0 {
+        bail!("cannot evaluate predictive search on a zero-mass subset");
+    }
+    Ok((total_weight, largest_weight))
+}
+
+fn validated_packed_subset_mass(subset: &[u16], local_weights: &[f64]) -> Result<(f64, f64)> {
+    let mut total_weight = 0.0;
+    let mut largest_weight = 0.0_f64;
+    for &slot in subset {
+        let weight = local_weights.get(slot as usize).copied().ok_or_else(|| {
+            anyhow!("predictive-search packed answer slot {slot} is out of range")
         })?;
         if !weight.is_finite() || weight < 0.0 {
             bail!("predictive-search weights must be finite and non-negative");

@@ -1581,6 +1581,238 @@ impl ExactSubsetKey {
                 .into_boxed_slice(),
         ))
     }
+
+    fn from_sorted_u16(subset: &[u16]) -> Self {
+        debug_assert!(subset.windows(2).all(|window| window[0] < window[1]));
+        if subset.len() <= EXACT_SUBSET_INLINE_CAPACITY {
+            let mut ids = [0u16; EXACT_SUBSET_INLINE_CAPACITY];
+            ids[..subset.len()].copy_from_slice(subset);
+            return Self(ExactSubsetStorage::Inline {
+                len: subset.len() as u8,
+                ids,
+            });
+        }
+        Self(ExactSubsetStorage::Heap(subset.to_vec().into_boxed_slice()))
+    }
+}
+
+const PACKED_SUBSET_MAX: usize = 256;
+
+pub(super) struct PackedSubsetPatterns {
+    stride: usize,
+    local_weights: Vec<f64>,
+    local_guess: Vec<Option<usize>>,
+    patterns: Vec<u8>,
+}
+
+impl PackedSubsetPatterns {
+    pub(super) fn build(
+        solver: &Solver,
+        subset: &[usize],
+        weights: &[f64],
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Option<Self>> {
+        if subset.is_empty()
+            || subset.len() > PACKED_SUBSET_MAX
+            || !subset.windows(2).all(|window| window[0] < window[1])
+        {
+            return Ok(None);
+        }
+        let stride = subset.len();
+        let mut patterns = vec![0u8; solver.guesses.len() * stride];
+        let primary_end = subset.partition_point(|&index| index < solver.primary_answer_count);
+        let primary_subset = &subset[..primary_end];
+        let fallback_subset = &subset[primary_end..];
+        let was_cancelled = std::sync::atomic::AtomicBool::new(false);
+        patterns
+            .par_chunks_mut(stride)
+            .enumerate()
+            .for_each(|(guess_index, row)| {
+                if guess_index % 64 == 0 && cancelled() {
+                    was_cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+                    return;
+                }
+                if was_cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+                    return;
+                }
+                let pt_row = solver.pattern_table.row(guess_index);
+                for (slot, &answer_index) in primary_subset.iter().enumerate() {
+                    row[slot] = pt_row[answer_index];
+                }
+                if !fallback_subset.is_empty() {
+                    let guess_bytes = &solver.guess_bytes[guess_index];
+                    for (offset, &answer_index) in fallback_subset.iter().enumerate() {
+                        row[primary_end + offset] =
+                            score_guess_bytes(guess_bytes, &solver.answer_bytes[answer_index]);
+                    }
+                }
+            });
+        if was_cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+            bail!("predictive search cancelled");
+        }
+        let local_weights = subset.iter().map(|&index| weights[index]).collect();
+        let local_guess = subset
+            .iter()
+            .map(|&index| solver.answer_to_guess[index])
+            .collect();
+        Ok(Some(Self {
+            stride,
+            local_weights,
+            local_guess,
+            patterns,
+        }))
+    }
+
+    #[inline]
+    pub(super) fn row(&self, guess_index: usize) -> &[u8] {
+        let start = guess_index * self.stride;
+        &self.patterns[start..start + self.stride]
+    }
+
+    #[inline]
+    pub(super) fn len(&self) -> usize {
+        self.stride
+    }
+}
+
+struct PackedPartitionFrame {
+    masses: [f64; PATTERN_SPACE],
+    largest_weights: [f64; PATTERN_SPACE],
+    counts: [u16; PATTERN_SPACE],
+    offsets: [u16; PATTERN_SPACE],
+    cursor: [u16; PATTERN_SPACE],
+    touched_patterns: Vec<u8>,
+    slots: Vec<u16>,
+}
+
+impl PackedPartitionFrame {
+    fn new() -> Self {
+        Self {
+            masses: [0.0; PATTERN_SPACE],
+            largest_weights: [0.0; PATTERN_SPACE],
+            counts: [0; PATTERN_SPACE],
+            offsets: [0; PATTERN_SPACE],
+            cursor: [0; PATTERN_SPACE],
+            touched_patterns: Vec::with_capacity(PATTERN_SPACE),
+            slots: Vec::with_capacity(PACKED_SUBSET_MAX),
+        }
+    }
+
+    fn reset(&mut self) {
+        for pattern in self.touched_patterns.drain(..) {
+            let idx = pattern as usize;
+            self.masses[idx] = 0.0;
+            self.largest_weights[idx] = 0.0;
+            self.counts[idx] = 0;
+        }
+    }
+
+    fn partition(&mut self, row: &[u8], weights: &[f64], subset: &[u16]) {
+        self.reset();
+        for &slot in subset {
+            let s = slot as usize;
+            let pattern = row[s] as usize;
+            if self.counts[pattern] == 0 {
+                self.touched_patterns.push(pattern as u8);
+            }
+            self.counts[pattern] += 1;
+            let weight = weights[s];
+            self.masses[pattern] += weight;
+            self.largest_weights[pattern] = self.largest_weights[pattern].max(weight);
+        }
+        let mut running = 0u16;
+        for &pattern in &self.touched_patterns {
+            let idx = pattern as usize;
+            self.offsets[idx] = running;
+            self.cursor[idx] = running;
+            running += self.counts[idx];
+        }
+        self.slots.resize(subset.len(), 0);
+        for &slot in subset {
+            let pattern = row[slot as usize] as usize;
+            let pos = self.cursor[pattern] as usize;
+            self.slots[pos] = slot;
+            self.cursor[pattern] = (pos + 1) as u16;
+        }
+    }
+
+    #[inline]
+    fn bucket_slots(&self, pattern: u8) -> &[u16] {
+        let idx = pattern as usize;
+        let start = self.offsets[idx] as usize;
+        let len = self.counts[idx] as usize;
+        &self.slots[start..start + len]
+    }
+}
+
+struct PackedExactScratch {
+    frames: Vec<PackedPartitionFrame>,
+    bound: ExactBoundScratch,
+    level_candidates: Vec<Vec<(usize, f64)>>,
+    level_signatures: Vec<rustc_hash::FxHashSet<[u8; EXACT_SUBSET_INLINE_CAPACITY]>>,
+    metrics_buf: Vec<GuessMetrics>,
+    posterior_buf: Vec<f64>,
+    used_candidate_pool: bool,
+}
+
+impl PackedExactScratch {
+    fn new() -> Self {
+        Self {
+            frames: Vec::new(),
+            bound: ExactBoundScratch::new(),
+            level_candidates: Vec::new(),
+            level_signatures: Vec::new(),
+            metrics_buf: Vec::new(),
+            posterior_buf: Vec::new(),
+            used_candidate_pool: false,
+        }
+    }
+
+    fn frame_mut(&mut self, depth: usize) -> &mut PackedPartitionFrame {
+        while self.frames.len() <= depth {
+            self.frames.push(PackedPartitionFrame::new());
+        }
+        &mut self.frames[depth]
+    }
+
+    fn take_level_candidates(&mut self, depth: usize) -> Vec<(usize, f64)> {
+        while self.level_candidates.len() <= depth {
+            self.level_candidates.push(Vec::new());
+        }
+        let mut buf = std::mem::take(&mut self.level_candidates[depth]);
+        buf.clear();
+        buf
+    }
+
+    fn put_level_candidates(&mut self, depth: usize, mut buf: Vec<(usize, f64)>) {
+        buf.clear();
+        if depth < self.level_candidates.len() {
+            self.level_candidates[depth] = buf;
+        }
+    }
+
+    fn take_level_signatures(
+        &mut self,
+        depth: usize,
+    ) -> rustc_hash::FxHashSet<[u8; EXACT_SUBSET_INLINE_CAPACITY]> {
+        while self.level_signatures.len() <= depth {
+            self.level_signatures.push(rustc_hash::FxHashSet::default());
+        }
+        let mut set = std::mem::take(&mut self.level_signatures[depth]);
+        set.clear();
+        set
+    }
+
+    fn put_level_signatures(
+        &mut self,
+        depth: usize,
+        mut set: rustc_hash::FxHashSet<[u8; EXACT_SUBSET_INLINE_CAPACITY]>,
+    ) {
+        set.clear();
+        if depth < self.level_signatures.len() {
+            self.level_signatures[depth] = set;
+        }
+    }
 }
 
 struct ExactBoundScratch {
@@ -3131,6 +3363,119 @@ mod tests {
         assert!((frozen.weights[1] / frozen.weights[3] - 9.0).abs() < 1e-9);
         let tail_total: f64 = [1, 2, 3, 4].iter().map(|i| frozen.weights[*i]).sum();
         assert!((tail_total - 0.2).abs() < 1e-12);
+    }
+
+    #[test]
+    fn packed_exact_and_lookahead_match_unpacked_costs_with_fallback_answers() {
+        let as_of = NaiveDate::from_ymd_opt(2026, 3, 10).expect("date");
+        let words = [
+            "cigar", "rebut", "sissy", "humph", "awake", "blush", "focal", "evade", "naval",
+            "serve", "heath", "dwarf", "model", "karma", "stink", "grade", "quiet", "bench",
+        ];
+        let mut solver = test_solver(&words);
+        {
+            let mut data = solver.data_mut();
+            // Last 4 answers live outside primary_answer_count (scored via score_guess_bytes).
+            data.primary_answer_count = words.len() - 4;
+            for i in data.primary_answer_count..words.len() {
+                data.answers[i].in_seed = false;
+            }
+        }
+        solver.config.exact_exhaustive_threshold = 4;
+        solver.config.exact_threshold = 18;
+        solver.config.fallback_activation_threshold = 20;
+        let mut state = solver.initial_state(as_of);
+        // Merge fallback answers directly into surviving to exercise mixed primary+fallback packing.
+        state.surviving.append(&mut state.fallback_surviving);
+        state.surviving.sort_unstable();
+        for (slot, &idx) in state.surviving.iter().enumerate() {
+            state.weights[idx] = 1.0 + (slot as f64) * 0.07;
+        }
+        state.total_weight = state.surviving.iter().map(|&i| state.weights[i]).sum();
+
+        let packed =
+            super::PackedSubsetPatterns::build(&solver, &state.surviving, &state.weights, &|| {
+                false
+            })
+            .expect("build packed")
+            .expect("packed present");
+        let slots = (0..packed.len() as u16).collect::<Vec<_>>();
+        let candidates = (0..solver.guesses.len()).collect::<Vec<_>>();
+
+        // Compare packed vs unpacked exact root evaluation.
+        let (packed_exact, packed_used_pool) = solver
+            .evaluate_exact_roots_packed_controlled(
+                &packed,
+                &slots,
+                candidates.clone(),
+                true,
+                5,
+                &|| false,
+            )
+            .expect("packed exact");
+        let mut unpacked_memo = PredictiveMemoMap::default();
+        let mut unpacked_scratch = ExactSearchScratch::new();
+        for &g in &candidates {
+            if let Some(packed_cost) = packed_exact[g] {
+                let unpacked_cost = solver
+                    .exact_cost_for_guess_controlled(
+                        g,
+                        super::ExactCostContext {
+                            subset: &state.surviving,
+                            weights: &state.weights,
+                            memo: &mut unpacked_memo,
+                            best_bound: f64::INFINITY,
+                            scratch: &mut unpacked_scratch,
+                            depth: 0,
+                        },
+                        &|| false,
+                    )
+                    .expect("unpacked exact");
+                assert!(
+                    (packed_cost - unpacked_cost).abs() < 1e-12,
+                    "guess {} mismatch: packed={packed_cost} unpacked={unpacked_cost}",
+                    solver.guesses[g]
+                );
+            }
+        }
+        assert_eq!(packed_used_pool, unpacked_scratch.used_candidate_pool);
+
+        // Compare packed vs unpacked lookahead root evaluation.
+        let mut packed_lookahead = vec![None; solver.guesses.len()];
+        solver
+            .evaluate_lookahead_roots_packed_controlled(
+                &packed,
+                &slots,
+                &candidates,
+                false,
+                &mut packed_lookahead,
+                &|| false,
+            )
+            .expect("packed lookahead");
+        let mut la_exact_memo = PredictiveMemoMap::default();
+        let mut la_scratch = ExactSearchScratch::new();
+        let mut la_memo = PredictiveMemoMap::default();
+        for &g in &candidates {
+            let unpacked_cost = solver
+                .lookahead_cost_for_guess(
+                    g,
+                    super::LookaheadCostContext {
+                        subset: &state.surviving,
+                        weights: &state.weights,
+                        expanded: false,
+                        exact_memo: &mut la_exact_memo,
+                        exact_scratch: &mut la_scratch,
+                        lookahead_memo: &mut la_memo,
+                    },
+                )
+                .expect("unpacked lookahead");
+            let packed_cost = packed_lookahead[g].expect("packed lookahead present");
+            assert!(
+                (packed_cost - unpacked_cost).abs() < 1e-12,
+                "lookahead guess {} mismatch: packed={packed_cost} unpacked={unpacked_cost}",
+                solver.guesses[g]
+            );
+        }
     }
 
     #[test]

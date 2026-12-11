@@ -61,6 +61,123 @@ impl Solver {
             .collect()
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "reusable scratch buffers avoid per-child heap allocations"
+    )]
+    pub(super) fn score_guess_metrics_for_packed_subset_into(
+        &self,
+        packed: &PackedSubsetPatterns,
+        subset: &[u16],
+        parallel: bool,
+        metrics_out: &mut Vec<GuessMetrics>,
+        posterior_buf: &mut Vec<f64>,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<()> {
+        let total_weight = subset
+            .iter()
+            .map(|&slot| packed.local_weights[slot as usize])
+            .sum::<f64>();
+        if posterior_buf.len() != self.guesses.len() {
+            posterior_buf.clear();
+            posterior_buf.resize(self.guesses.len(), 0.0);
+        }
+        if total_weight > 0.0 {
+            for &slot in subset {
+                let s = slot as usize;
+                if let Some(guess_index) = packed.local_guess[s] {
+                    posterior_buf[guess_index] = packed.local_weights[s] / total_weight;
+                }
+            }
+        }
+        let posterior_slice = posterior_buf.as_slice();
+        let result = if parallel {
+            let was_cancelled = std::sync::atomic::AtomicBool::new(false);
+            (0..self.guesses.len())
+                .into_par_iter()
+                .map_init(GuessMetricScratch::new, |scratch, guess_index| {
+                    if guess_index % 64 == 0 && cancelled() {
+                        was_cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    if was_cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+                        return self.score_partition_metrics(guess_index, scratch, 0.0, 0.0);
+                    }
+                    self.score_packed_guess_metrics(
+                        guess_index,
+                        scratch,
+                        packed,
+                        subset,
+                        total_weight,
+                        posterior_slice[guess_index],
+                    )
+                })
+                .collect_into_vec(metrics_out);
+            if was_cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+                Err(anyhow!("predictive search cancelled"))
+            } else {
+                Ok(())
+            }
+        } else {
+            let mut scratch = GuessMetricScratch::new();
+            metrics_out.clear();
+            metrics_out.reserve(self.guesses.len().saturating_sub(metrics_out.capacity()));
+            let mut err = Ok(());
+            for (guess_index, &posterior_answer_probability) in posterior_slice.iter().enumerate() {
+                if guess_index % 64 == 0 && cancelled() {
+                    err = Err(anyhow!("predictive search cancelled"));
+                    break;
+                }
+                metrics_out.push(self.score_packed_guess_metrics(
+                    guess_index,
+                    &mut scratch,
+                    packed,
+                    subset,
+                    total_weight,
+                    posterior_answer_probability,
+                ));
+            }
+            err
+        };
+        if total_weight > 0.0 {
+            for &slot in subset {
+                if let Some(guess_index) = packed.local_guess[slot as usize] {
+                    posterior_buf[guess_index] = 0.0;
+                }
+            }
+        }
+        result
+    }
+
+    fn score_packed_guess_metrics(
+        &self,
+        guess_index: usize,
+        scratch: &mut GuessMetricScratch,
+        packed: &PackedSubsetPatterns,
+        subset: &[u16],
+        total_weight: f64,
+        posterior_answer_probability: f64,
+    ) -> GuessMetrics {
+        scratch.reset();
+        let row = packed.row(guess_index);
+        for &slot in subset {
+            let s = slot as usize;
+            let pattern = row[s] as usize;
+            if scratch.counts[pattern] == 0 {
+                scratch.touched_patterns.push(pattern as u8);
+            }
+            let weight = packed.local_weights[s];
+            scratch.masses[pattern] += weight;
+            scratch.largest_weights[pattern] = scratch.largest_weights[pattern].max(weight);
+            scratch.counts[pattern] += 1;
+        }
+        self.score_partition_metrics(
+            guess_index,
+            scratch,
+            total_weight,
+            posterior_answer_probability,
+        )
+    }
+
     #[cfg(test)]
     pub(super) fn score_guess_metrics_for_subset(
         &self,
