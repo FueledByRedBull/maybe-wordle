@@ -556,6 +556,24 @@ pub fn validate_predictive_config(config: &PriorConfig) -> Result<()> {
         {
             bail!("fallback_tier.tier_mass_share must be finite and strictly between zero and one");
         }
+        if let Some(primary_share) = tier.primary_mass_share
+            && (!primary_share.is_finite() || primary_share <= 0.0 || primary_share >= 1.0)
+        {
+            bail!(
+                "fallback_tier.primary_mass_share must be finite and strictly between zero and one"
+            );
+        }
+    }
+    if let Some(routing) = &config.effective_routing {
+        if !routing.mass_coverage.is_finite()
+            || routing.mass_coverage <= 0.0
+            || routing.mass_coverage > 1.0
+        {
+            bail!("effective_routing.mass_coverage must be finite and in (0, 1]");
+        }
+        if routing.raw_survivor_cap == 0 {
+            bail!("effective_routing.raw_survivor_cap must be positive");
+        }
     }
     for (word, weight) in &config.manual_weights {
         if word.len() != 5 || !word.bytes().all(|byte| byte.is_ascii_lowercase()) {

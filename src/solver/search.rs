@@ -280,9 +280,8 @@ impl Solver {
             );
         }
         let assessment = self.assess_state_danger(state, &metrics);
-        let search_mode = forced_search_mode.unwrap_or_else(|| {
-            predictive_search_mode(&self.config, state.surviving.len(), assessment)
-        });
+        let search_mode = forced_search_mode
+            .unwrap_or_else(|| predictive_search_mode_for_state(&self.config, state, assessment));
         metrics.retain(|metric| metric.worst_non_green_bucket_size < state.surviving.len());
         if metrics.is_empty() {
             bail!(
@@ -3454,6 +3453,62 @@ pub(super) fn book_usage_for_mode(mode: PredictiveSuggestionMode) -> PredictiveB
         PredictiveSuggestionMode::LiveOnly => PredictiveBookUsage::None,
         PredictiveSuggestionMode::FastDiskOnly => PredictiveBookUsage::DiskOnly,
         PredictiveSuggestionMode::Full => PredictiveBookUsage::Full,
+    }
+}
+
+pub(super) fn effective_survivor_count(state: &SolveState, mass_coverage: f64) -> usize {
+    if state.surviving.len() <= 1 || state.total_weight <= 0.0 {
+        return state.surviving.len();
+    }
+    let target = state.total_weight * mass_coverage;
+    let mut weights = state
+        .surviving
+        .iter()
+        .map(|&index| state.weights[index])
+        .collect::<Vec<_>>();
+    weights.sort_by(|left, right| right.total_cmp(left));
+    let mut cumulative = 0.0;
+    for (count, weight) in weights.into_iter().enumerate() {
+        cumulative += weight;
+        if cumulative >= target {
+            return count + 1;
+        }
+    }
+    state.surviving.len()
+}
+
+pub(super) fn predictive_search_mode_for_state(
+    config: &PriorConfig,
+    state: &SolveState,
+    assessment: StateDangerAssessment,
+) -> PredictiveSearchMode {
+    let raw = state.surviving.len();
+    let base = predictive_search_mode(config, raw, assessment);
+    let Some(routing) = &config.effective_routing else {
+        return base;
+    };
+    if state.fallback_active || raw > routing.raw_survivor_cap {
+        return base;
+    }
+    match config.search_policy_mode {
+        crate::config::SearchPolicyMode::Staged
+        | crate::config::SearchPolicyMode::StagedFixedBelief => {}
+        _ => return base,
+    }
+    if matches!(base, PredictiveSearchMode::Exact(_)) {
+        return base;
+    }
+    let effective = effective_survivor_count(state, routing.mass_coverage);
+    if effective <= config.exact_threshold {
+        // Keep Exact(Exhaustive) strictly gated on raw survivor count; effective-mass
+        // promotion always enters Exact(Pooled) so large cooled-down tails stay fast.
+        PredictiveSearchMode::Exact(ExactSuggestionMode::Pooled)
+    } else if matches!(base, PredictiveSearchMode::ProxyOnly)
+        && effective <= config.lookahead_threshold
+    {
+        PredictiveSearchMode::Lookahead
+    } else {
+        base
     }
 }
 

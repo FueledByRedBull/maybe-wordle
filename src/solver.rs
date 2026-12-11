@@ -3307,6 +3307,8 @@ mod tests {
             words_path: std::path::PathBuf::from("tier1.txt"),
             tier_mass_share: 0.9,
             preserve_on_core_exhaustion: true,
+            primary_mass_share: None,
+            promote_after_first_turn: true,
         });
 
         let initial = solver.initial_state(as_of);
@@ -3363,6 +3365,127 @@ mod tests {
         assert!((frozen.weights[1] / frozen.weights[3] - 9.0).abs() < 1e-9);
         let tail_total: f64 = [1, 2, 3, 4].iter().map(|i| frozen.weights[*i]).sum();
         assert!((tail_total - 0.2).abs() < 1e-12);
+    }
+
+    #[test]
+    fn primary_tier1_promotion_moves_tier1_to_primary_and_keeps_tier2_dormant() {
+        let as_of = NaiveDate::from_ymd_opt(2026, 3, 10).expect("date");
+        // 0: core seed ("cigar"), 1: future history-only Tier 1 ("humph"),
+        // 2: unlisted Tier 1 ("balsa"), 3..=4: unlisted Tier 2 ("xylyl", "qophs")
+        let mut solver = test_solver(&["cigar", "humph", "balsa", "xylyl", "qophs"]);
+        {
+            let mut data = solver.data_mut();
+            data.primary_answer_count = 2;
+            data.answers[1].in_seed = false;
+            data.answers[1].history_dates =
+                vec![NaiveDate::from_ymd_opt(2026, 3, 15).expect("future date")];
+            data.fallback_tier_mask = Some(vec![false, true, true, false, false]);
+            data.fallback_tier_fingerprint = Some("test-primary-tier-fp".to_string());
+        }
+        // Immediate Turn-1 promotion (`promote_after_first_turn = false`):
+        solver.config.fallback_tier = Some(crate::config::FallbackTierConfig {
+            words_path: std::path::PathBuf::from("tier1.txt"),
+            tier_mass_share: 0.9,
+            preserve_on_core_exhaustion: true,
+            primary_mass_share: Some(0.1),
+            promote_after_first_turn: false,
+        });
+
+        let initial = solver.initial_state(as_of);
+        assert_eq!(initial.surviving, vec![0, 1, 2]);
+        assert_eq!(initial.fallback_surviving, vec![3, 4]);
+        let tier1_mass = initial.weights[1] + initial.weights[2];
+        assert!((tier1_mass / initial.total_weight - 0.1).abs() < 1e-12);
+        assert!((initial.weights[1] - initial.weights[2]).abs() < 1e-12);
+        assert!(initial.recovery_weights[3] > 0.0);
+        assert!(initial.recovery_weights[3] < initial.weights[1]);
+
+        // Default post-Turn-1 promotion (`promote_after_first_turn = true`):
+        // Turn 1 keeps only core in `surviving`, then first `apply_feedback` promotes Tier 1
+        // while keeping Tier 2 dormant in `fallback_surviving`.
+        solver.config.fallback_activation_threshold = 0;
+        solver
+            .config
+            .fallback_tier
+            .as_mut()
+            .expect("tier")
+            .promote_after_first_turn = true;
+        let mut deferred = solver.initial_state(as_of);
+        assert_eq!(deferred.surviving, vec![0]);
+        assert_eq!(deferred.fallback_surviving, vec![1, 2, 3, 4]);
+        solver
+            .apply_feedback(&mut deferred, "cigar", score_guess("cigar", "humph"))
+            .expect("promote Tier-1 after Turn 1");
+        // "humph" (Tier 1) is promoted into surviving; "xylyl" (Tier 2) stays dormant!
+        assert_eq!(deferred.surviving, vec![1]);
+        assert!(deferred.fallback_surviving.contains(&3));
+        assert!(!deferred.fallback_active);
+        assert!(deferred.weights[1] > 0.0);
+    }
+
+    #[test]
+    fn effective_mass_routing_promotes_heavy_core_to_pooled_exact_without_exhaustive_blowup() {
+        let mut config = PriorConfig {
+            exact_threshold: 4,
+            exact_exhaustive_threshold: 2,
+            lookahead_threshold: 6,
+            effective_routing: Some(crate::config::EffectiveRoutingConfig {
+                mass_coverage: 0.95,
+                raw_survivor_cap: 12,
+            }),
+            ..PriorConfig::default()
+        };
+        let mut weights = vec![0.0; 10];
+        weights[0] = 10.0;
+        weights[1] = 10.0;
+        for w in weights.iter_mut().skip(2) {
+            *w = 0.05; // 8 cooled-down words carry 0.4 / 20.4 = 1.96% total mass
+        }
+        let state = super::SolveState {
+            condition_only: false,
+            surviving: (0..10).collect(),
+            fallback_surviving: Vec::new(),
+            fallback_active: false,
+            modeled_weights: weights.clone(),
+            recovery_weights: weights.clone(),
+            total_weight: weights.iter().sum(),
+            modeled_total_weight: weights.iter().sum(),
+            weights,
+            recovery_mode_used: None,
+        };
+        let calm = StateDangerAssessment {
+            danger_score: 0.0,
+            dangerous_lookahead: false,
+            dangerous_exact: false,
+        };
+
+        assert_eq!(super::search::effective_survivor_count(&state, 0.95), 2);
+        assert_eq!(
+            super::search::predictive_search_mode_for_state(&config, &state, calm),
+            PredictiveSearchMode::Exact(ExactSuggestionMode::Pooled)
+        );
+
+        // Respect fallback_active: never promote large merged fallback states into Exact(Pooled).
+        let mut fallback_state = state.clone();
+        fallback_state.fallback_active = true;
+        assert_eq!(
+            super::search::predictive_search_mode_for_state(&config, &fallback_state, calm),
+            PredictiveSearchMode::ProxyOnly
+        );
+
+        // Respect raw_survivor_cap: above cap, fall back to standard raw routing (ProxyOnly here).
+        config.effective_routing.as_mut().unwrap().raw_survivor_cap = 8;
+        assert_eq!(
+            super::search::predictive_search_mode_for_state(&config, &state, calm),
+            PredictiveSearchMode::ProxyOnly
+        );
+
+        // Disabled (None): matches standard raw routing.
+        config.effective_routing = None;
+        assert_eq!(
+            super::search::predictive_search_mode_for_state(&config, &state, calm),
+            PredictiveSearchMode::ProxyOnly
+        );
     }
 
     #[test]
