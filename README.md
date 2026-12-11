@@ -17,9 +17,11 @@ for the guess that minimises expected guesses under that belief. It ships a
 desktop GUI and a CLI, plus a separate certificate-checked solver for fixed
 models.
 
-Status: finished. This was a personal research project and v1.0.0 is its final
-release. It is not being developed further, and the limits below are accepted
-as they stand.
+Status: maintenance release (`v1.1.0`). The sub-three research goal closed at
+v1.0.0 without a promoted replacement for `config/prior.toml`. Version 1.1.0
+keeps that selected solver configuration unchanged while shipping a redesigned
+desktop GUI, faster exact and live search kernels, opt-in research knobs, and
+dependency security fixes.
 
 ## Results at a glance
 
@@ -49,16 +51,18 @@ as they stand.
   v1.0.0 dependency updates changed files that freeze binds, so it can no
   longer run.
 
-Accepted limits at v1.0.0:
+Accepted limits at v1.1.0:
 
-- The GUI has been checked natively only on Windows, and never with a screen
-  reader.
+- The GUI has been checked natively only on Windows (with the October 12 UIA
+  pass on the pre-redesign build and automated headless layout, AccessKit, and
+  WCAG AA contrast tests on v1.1.0); a fresh native UIA pass on the redesigned
+  build and a screen-reader pass remain open.
 - Persistence has not been tested on a share hosted by another machine.
 - The staged lookahead, danger and pool-expansion stages stay in the selected
   configuration, although they are not shown to improve the score.
-- Four unmaintained crates remain in the lockfile, documented in
+- Five unmaintained crates remain in the lockfile (four transitive Linux/BSD
+  UI dependencies plus `chrono` 0.4.45), documented in
   [DEPENDENCIES.md](docs/DEPENDENCIES.md).
-- Dependency updates and security fixes after v1.0.0 are not planned.
 
 ## Quick start
 
@@ -74,7 +78,7 @@ cargo run -- build-model   # derive the model files under data/derived/
 cargo run                  # open the GUI
 ```
 
-The [v1.0.0 release](https://github.com/FueledByRedBull/maybe-wordle/releases/tag/v1.0.0)
+The [v1.1.0 release](https://github.com/FueledByRedBull/maybe-wordle/releases/tag/v1.1.0)
 has Windows executables. They still need the repository's `config/` and `data/`
 directories, so put them in a folder inside a clone. They contain no NYT data;
 run `sync-data` and `build-model` first, as above.
@@ -171,19 +175,24 @@ boundaries and the verification map are in
 ## The GUI
 
 The GUI is a predictive-first workspace with Play, Policy, Diagnostics and
-Formal views. In Play you type a guess, enter feedback as five symbols or by
-clicking the tiles, and press Enter. The board, ranked suggestions, a
-suggestion inspector and a filterable, exportable candidate list update in the
-background; a newer request cancels an obsolete one, and a rejected row keeps
-your draft. Tiles carry `A`, `P` and `C` text markers as well as colour. A Text
-slider scales the interface from 85% to 135%, and narrow windows stack the
-layout into one column. The minimum window is 560 by 620.
+Formal views, built around a dark navigation bar, a light newsprint canvas and
+a unified design system ([DESIGN.md](DESIGN.md)). In Play you type a guess,
+enter feedback as five symbols or by clicking the active row directly on the
+5x6 board, and press Enter; you can also load the top pick or any ranked
+alternative into the draft row with one click (`Use guess` / `Use`). Move
+evidence, the filterable and exportable candidate list, and optional finite
+search controls stay behind progressive disclosure so daily play stays focused.
+Background searches cancel atomically when a newer request arrives, wake the UI
+immediately on completion, and keep your draft if a row is rejected. Tiles
+carry `A`, `P` and `C` corner markers alongside WCAG 2.2 AA contrast-checked
+fills. A Text slider scales the interface from 85% to 135%, and narrow windows
+stack into one column down to 560 by 620.
 
-On 2026-10-12 the packaged Windows build was checked through UI Automation and
-sent keystrokes: every input control exposes a name, no control leaves the
-window at the minimum size or at 135% text, and typing a row and pressing Enter
-applies it and returns focus to the Guess field. A screen-reader pass is still
-open.
+On 2026-10-12 the packaged pre-redesign Windows build passed native UI
+Automation and keyboard checks. For v1.1.0, automated unit and headless egui
+tests cover palette WCAG AA contrast, responsive wrapping down to 560 by 620 at
+135% text, keyboard navigation, and AccessKit naming; a fresh native Windows
+UIA pass on the redesigned layout and a live screen-reader pass remain open.
 
 Detailed behaviour and the verification history are in
 [docs/EXPERIMENTS.md](docs/EXPERIMENTS.md#gui-behaviour-and-verification-history).
@@ -378,8 +387,11 @@ This development comparison did not access the sealed window and does not establ
 <!-- END GENERATED ROLLING EVIDENCE -->
 
 The September experiments behind these tables, including the rejected
-finite-horizon, learned-proxy and survival-prior routes, are summarised in
-[docs/EXPERIMENTS.md](docs/EXPERIMENTS.md).
+finite-horizon, learned-proxy and survival-prior routes, plus the December 2026
+opt-in tail and routing experiments, are summarised in
+[docs/EXPERIMENTS.md](docs/EXPERIMENTS.md). The v1.1.0 solver kernel speedups
+(which keep outputs unchanged under `config/prior.toml`) are recorded in
+[docs/PERFORMANCE.md](docs/PERFORMANCE.md).
 
 ## Formal mode
 
@@ -421,12 +433,14 @@ data/seed/    pinned guess and answer lists with provenance
 data/raw/     synced NYT history (ignored)
 data/derived/ generated model files, pattern table and predictive books (ignored)
 data/formal/  formal artifacts by model id (generated files ignored)
-src/          main.rs (CLI), gui.rs and gui/ (GUI), solver.rs and solver/ (search, evaluation),
-              predictive/ (policies and state), formal.rs and formal/ (builder and verifier),
-              scoring.rs, model.rs, pattern_table.rs, atomic_file.rs, experiments/
+src/          main.rs (CLI), gui.rs and gui/ (GUI and theme.rs), solver.rs and solver/ (search,
+              evaluation), predictive/ (policies and state), formal.rs and formal/ (builder and
+              verifier), scoring.rs, model.rs, pattern_table.rs, atomic_file.rs, experiments/
 tests/        integration and predictive characterization tests
 benches/      Criterion benchmarks and the performance profile
 benchmarks/   retained machine-readable evidence
+DESIGN.md     desktop GUI visual tokens, layout rules, and contrast guarantees
+CHANGELOG.md  release history
 docs/         see below
 ```
 
@@ -450,9 +464,11 @@ data, replace artifacts or run for a long time.
 
 | Document | What it covers |
 | --- | --- |
-| [docs/PREDICTIVE_MATH.md](docs/PREDICTIVE_MATH.md) | The mathematical contract of the predictive solver |
-| [docs/EXPERIMENTS.md](docs/EXPERIMENTS.md) | Experiment and evidence tooling, September 2026 experiment notes, GUI behaviour and verification history |
-| [docs/PERFORMANCE.md](docs/PERFORMANCE.md) | Latency and resource measurements and how to reproduce them |
+| [CHANGELOG.md](CHANGELOG.md) | Release history for v1.0.0 and v1.1.0 |
+| [DESIGN.md](DESIGN.md) | Desktop GUI color palette, typography, layout rules, and WCAG AA contrast contract |
+| [docs/PREDICTIVE_MATH.md](docs/PREDICTIVE_MATH.md) | The mathematical contract of the predictive solver and opt-in extensions |
+| [docs/EXPERIMENTS.md](docs/EXPERIMENTS.md) | Experiment and evidence tooling, September and December 2026 experiment notes, GUI behaviour and verification history |
+| [docs/PERFORMANCE.md](docs/PERFORMANCE.md) | Latency, resource, and v1.1.0 kernel-speedup measurements and how to reproduce them |
 | [docs/PERSISTENCE.md](docs/PERSISTENCE.md) | Atomic artifact replacement, formal generations and once-only evaluation markers |
 | [docs/DEPENDENCIES.md](docs/DEPENDENCIES.md) | Dependency, CI and audit-exception policy |
 | [Research close-out](docs/superpowers/plans/2026-10-03-subthree-research.md) | Why the sub-three research stopped, the oracle kill-test and the reopening bar |

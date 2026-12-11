@@ -48,6 +48,26 @@ All masses must be finite and non-negative, and the normalized total must be wit
 
 Dormant valid guesses receive a total raw fallback mass controlled by `fallback_prior_mass`. They are filtered by every observation but become active only under the declared `fallback_activation_threshold`/inconsistency rule. This extends coverage without constructing a full guess-by-all-valid-answers pattern table; it does not guarantee coverage of future editorial answers. A future history-only word outside the guess dictionary is excluded from dormant support until date-eligible, so it cannot dilute earlier fallback weights.
 
+### Opt-in two-tier unlisted fallback (`[fallback_tier]`)
+
+`PriorConfig` supports an optional `[fallback_tier]` table (omitted by default
+in `config/prior.toml`, preserving existing config identities and registry
+leaves when unset). When configured with a newline-delimited 5-letter
+`words_path` and `tier_mass_share` in `(0, 1)`, unlisted fallback words present
+in that file (Tier 1) receive `tier_mass_share` of `fallback_prior_mass`, while
+the remaining unlisted words (Tier 2) share `1 - tier_mass_share`; the list
+contents are SHA-256 bound into solver artifact identities. When
+`preserve_on_core_exhaustion` is true (default), core exhaustion keeps the
+two-tier relative weights rather than flattening all remaining candidates under
+`uniform_over_support`.
+
+An additional opt-in `primary_mass_share` in `(0, 1)` allocates that fraction
+of modeled primary mass to surviving unlisted Tier-1 words while keeping Tier-2
+words dormant. When `promote_after_first_turn` is true (default), promotion is
+deferred until after Turn 1 feedback so the opening guess is still ranked on
+the core seed distribution rather than shifted by unweighted bucket-size terms.
+This mechanism is an opt-in research knob, not active in `config/prior.toml`.
+
 ### Experimental finite-horizon policy
 
 The September `finite_fast` and `finite_strong` policies are experimental and
@@ -396,7 +416,8 @@ Activation and pool size formerly depended on exact/lookahead thresholds. This m
 
 Within exact mode, states at or below `exact_exhaustive_threshold` scan every allowed guess; larger eligible states use a bounded candidate pool. Candidate-pool exact search is exact only over that pool. The pool is a deduplicated mixture of the primary proxy, entropy, worst-bucket, worst-mass, solve-probability, and posterior-answer rankings. Each source fraction is registered independently. Tight and medium score-gap expansion multipliers are also registered rather than fixed in code.
 
-For a pooled exact request for the top `K` suggestions, the implementation can
+For an exact request for the top `K` suggestions (`Exact(Pooled)`,
+`Exact(Exhaustive)`, or `EscalatedExact`), the implementation can
 avoid recursive evaluation of roots that provably cannot enter that prefix. For
 root guess `g`, let `M` be the current total mass and, for each non-green
 feedback bucket `b`, let `m_b` be its mass and `w_b` its largest answer mass.
@@ -409,10 +430,23 @@ needed, and every answer other than the heaviest needs at least one more.
 Roots are evaluated in ascending bound order; once `K` exact costs are known,
 later roots with bounds strictly above the `K`th cost (plus a floating-point
 guard) are skipped. Equal or near-equal bounds remain eligible. This preserves
-the requested exact-cost prefix within the *same candidate pool*, not global
-optimality, a six-turn objective, or exact costs for unrequested rows. The
-shortcut is disabled when coverage is the primary ranking key or exhaustive
-mode is selected.
+the requested exact-cost prefix within the *same candidate pool* (or full
+allowed dictionary for exhaustive exact mode), not global optimality for pooled
+modes, a six-turn objective, or exact costs for unrequested rows. The
+shortcut is disabled when second-turn coverage is the primary ranking key.
+
+### Opt-in effective-mass regime routing (`[effective_routing]`)
+
+`PriorConfig` also supports an optional `[effective_routing]` table with
+`mass_coverage` in `(0, 1]` and `raw_survivor_cap` (omitted by default in
+`config/prior.toml`). When present and `state.fallback_active` is false, states
+whose raw survivor count is within `raw_survivor_cap` count the minimum number
+of highest-mass survivors carrying `mass_coverage` of total posterior mass; if
+that effective count fits within `exact_threshold` or `lookahead_threshold`,
+`staged` search routes into `Exact(Pooled)` or `Lookahead` accordingly. The
+`fallback_active` guard skips promotion once dormant fallback has activated so
+broad fallback tails do not trigger expensive exact search. Like
+`[fallback_tier]`, this routing rule is opt-in and inactive in production.
 
 Common positive scaling of answer masses leaves normalized probabilities unchanged
 (apart from floating-point rounding); this is different from scaling score weights.

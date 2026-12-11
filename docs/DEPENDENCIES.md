@@ -31,24 +31,44 @@ have no unknown vulnerabilities.
 
 ## Reviewed maintenance warnings
 
-The 2026-10-12 check of the actual lockfile with cargo-audit 0.22.2, after the
-updates listed below, passed the warning-denied command with exactly the one
-documented maintenance exception, against 1,307 advisories. Database revision:
-`57dcc0f2192e025138907a495c1ac9a7e1e3e123` (2026-10-12). The reassessment
-earlier that day used `7eebec69c352c7191b1f13eb95dd510eeca5d1de`, and the
-2026-10-05 close-out check used `ef6173cbc5c50ec8166f9a5b28f07834144373ee`.
+The 2026-12-11 check of the actual lockfile (518 crate dependencies) with
+`cargo-audit` 0.22.2, after the v1.1.0 updates listed below, passed the
+warning-denied command with zero vulnerabilities, zero soundness warnings, zero
+yanked crates, and five documented maintenance exceptions, against 1,641
+advisories. Database revision:
+`9af89d8dc6de67777f9d58b78106c8add835ea2b` (2026-12-11). Earlier recorded checks
+used `57dcc0f2192e025138907a495c1ac9a7e1e3e123` (2026-10-12),
+`7eebec69c352c7191b1f13eb95dd510eeca5d1de` (earlier 2026-10-12), and
+`ef6173cbc5c50ec8166f9a5b28f07834144373ee` (2026-10-05).
 
 | Advisory | Locked package | Review and disposition |
 | --- | --- | --- |
-| [RUSTSEC-2026-0192](https://rustsec.org/advisories/RUSTSEC-2026-0192.html) | `ttf-parser` 0.25.1 | Unmaintained transitive font parser. `epaint` 0.36 renders text with `skrifa` and no longer uses `ab_glyph`. The remaining path is `winit` 0.30.13, `sctk-adwaita` 0.10.1, `ab_glyph`, `owned_ttf_parser`: the Wayland window-decoration title font, on Linux and BSD targets only. The audit scans the whole lockfile, so the exception stays although Windows and macOS builds do not compile the parser. Keep it visible as dependency debt; do not claim the parser is risk-free. Removing it needs an upstream `winit` or `sctk-adwaita` release without `ab_glyph`. |
+| [RUSTSEC-2026-0192](https://rustsec.org/advisories/RUSTSEC-2026-0192.html) | `ttf-parser` 0.25.1 | Unmaintained transitive font parser. `epaint` 0.36 renders text with `skrifa` and no longer uses `ab_glyph`. The remaining path is `winit` 0.30.13, `sctk-adwaita` 0.10.1, `ab_glyph` 0.2.33, `owned_ttf_parser` 0.25.3: the Wayland window-decoration title font, on Linux and BSD targets only. The audit scans the whole lockfile, so the exception stays although Windows and macOS builds do not compile the parser. Keep it visible as dependency debt; do not claim the parser is risk-free. Removing it needs an upstream `winit` or `sctk-adwaita` release without `ab_glyph`. |
 | [RUSTSEC-2026-0370](https://rustsec.org/advisories/RUSTSEC-2026-0370.html), [RUSTSEC-2026-0371](https://rustsec.org/advisories/RUSTSEC-2026-0371.html), [RUSTSEC-2026-0372](https://rustsec.org/advisories/RUSTSEC-2026-0372.html) | `zvariant` 5.15.0, `zbus_names` 4.3.4, `zvariant_derive` 5.15.0 | Unmaintained, with no patched version: these crates merged into `zbus` 6. They arrive through `eframe`, `egui-winit`, `accesskit_winit` and `accesskit_unix`, the Linux and BSD accessibility bridge. `cargo tree --locked -i zvariant` prints nothing on Windows, so the released executables do not contain them. Removing them needs an upstream `accesskit` release on `zbus` 6. |
+| [RUSTSEC-2026-0543](https://rustsec.org/advisories/RUSTSEC-2026-0543.html) | `chrono` 0.4.45 | Direct dependency marked unmaintained on 2026-09-14 with no reported security vulnerability. `chrono::NaiveDate` and serde date formatting are used across 18 source and test modules; migrating to `jiff` or `time` is deferred out of the v1.1.0 release to keep serialized formats and public APIs unchanged. Revisit on any future major release or if a security advisory is filed. |
 
 Only these advisory IDs are ignored by the warning-denied job. New advisories
 fail the job. Do not add broad package ignores, suppress database errors, or
 label an unreviewed exception as a clean audit.
 
-The project closed at v1.0.0 on 2026-11-01. These exceptions are accepted as
-they stand, and no further reassessment or dependency update is planned.
+Lockfile changes on 2026-12-11, for v1.1.0:
+
+- `quinn-udp` 0.5.14 to 0.5.16 for RUSTSEC-2026-0538.
+- `serde_json` 1.0.154 to 1.0.157 for RUSTSEC-2026-0649, RUSTSEC-2026-0650 and
+  RUSTSEC-2026-0659.
+- `url` 2.5.8 to 2.5.9 (with `form_urlencoded` 1.2.2 to 1.2.3) for
+  RUSTSEC-2026-0592.
+- `rustix` 1.1.4 to 1.1.6 for RUSTSEC-2026-0486.
+- `hyper` 1.8.1 to 1.13.1 (with `want` 0.3.1 to 0.3.2), which dropped
+  unmaintained `pin-utils` 0.1.0 (RUSTSEC-2026-0441) and duplicate
+  `windows-sys` 0.60.2 / `windows-targets` 0.53.5 entries.
+- Cleared all yanked crates: `serde`, `serde_core` and `serde_derive` 1.0.229 to
+  1.0.230; `async-executor` 1.14.0 to 1.14.1; `pin-project-lite` 0.2.17 to
+  0.2.19; `owned_ttf_parser` 0.25.1 to 0.25.3 (with `ab_glyph` 0.2.32 to
+  0.2.33).
+- The open Dependabot updates: `clap` 4.6.7 to 4.6.10 (`clap_builder` 4.6.10,
+  `clap_derive` 4.6.9, `proc-macro2` 1.0.107, `quote` 1.0.47, `syn` 3.0.10),
+  `sha2` 0.11.0 to 0.11.3, and `rustc-hash` 2.1.3 to 2.1.4.
 
 Lockfile changes on 2026-11-01, for v1.0.0:
 
@@ -82,7 +102,7 @@ Lockfile changes on 2026-10-12, all before the prospective freeze was made:
 Local reproduction:
 
 ```powershell
-cargo audit --file Cargo.lock --deny warnings --ignore RUSTSEC-2026-0192 --ignore RUSTSEC-2026-0370 --ignore RUSTSEC-2026-0371 --ignore RUSTSEC-2026-0372
+cargo audit --file Cargo.lock --deny warnings --ignore RUSTSEC-2026-0192 --ignore RUSTSEC-2026-0370 --ignore RUSTSEC-2026-0371 --ignore RUSTSEC-2026-0372 --ignore RUSTSEC-2026-0543
 cargo tree --locked --target all --invert ttf-parser@0.25.1
 ```
 

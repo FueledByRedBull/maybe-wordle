@@ -675,6 +675,56 @@ shared deadline during the eighth (`generation_elapsed_ms=240875`,
 its cost does not support a live router. The deadline is cooperative around
 root checks and final identity/provenance work, so a small overrun is possible.
 
+### December 2026 (v1.1.0) solver and GUI performance pass
+
+The v1.1.0 release combines four behavior-preserving solver speedups with GUI
+worker responsiveness fixes while keeping `config/prior.toml` and every
+selected move unchanged:
+
+1. **Exact search kernel (`src/solver/search.rs`, `src/solver.rs`):** direct
+   O(1) two-answer handling, surviving-first seeding with singleton-split early
+   proofs, touched-bucket lower bounds (`ExactBoundScratch`) avoiding 243-slot
+   zero scans, reusable per-depth scratch buffers with inline `[u8; 16]`
+   partition deduplication, mid-branch remaining lower-bound pruning, and
+   `bound_ranked_prefix` root pruning extended to `Exact(Exhaustive)` and
+   `EscalatedExact`.
+2. **Ranking, fallback, finite search, and LTO (`src/scoring.rs`,
+   `src/solver/ranking.rs`, `src/solver/finite.rs`, `Cargo.toml`):** precomputed
+   answer-to-guess indices and 5-byte word arrays, unrolled byte scoring,
+   partial top-`K` selection (`select_nth_unstable_by`) without materializing
+   unreturned strings, `FxHashMap`/`FxHashSet` plus inline `CompactIndexList`
+   and lockstep scans in finite search, and `[profile.release] lto = "thin"`
+   with `codegen-units = 1`.
+3. **Packed active-subset patterns and Rayon root parallelism
+   (`src/pattern_table.rs`, `src/solver/search.rs`, `src/solver/ranking.rs`):**
+   contiguous `[guess][slot]` `u8` packing for active subsets up to 256 answers
+   (scoring fallback answers once), counting-sort `PackedPartitionFrame` and
+   `[u16; 64]` stack buffers, and Rayon parallel passes for exhaustive root
+   bounds, depth-0 exact children, and deduplicated lookahead children.
+4. **GUI worker responsiveness (`src/gui.rs`, `src/gui/runtime.rs`):**
+   lock-free `AtomicU64`/`AtomicBool` cancellation checks, immediate
+   `request_repaint()` wakeups on worker completion (replacing 50 ms polling),
+   and in-place attachment of the optional formal solver via `RwLock` without
+   restarting or cancelling predictive work.
+
+Matched single-machine Windows release measurements against the pre-pass v1.0.0
+baseline under unchanged `config/prior.toml`:
+
+| Workload | v1.0.0 baseline | v1.1.0 | Speedup / verification |
+| --- | ---: | ---: | --- |
+| `OLATE:10001` top-1 (fresh / warm) | 778.42 / 792.76 ms | 24.33 / 17.47 ms | 32.0x / 45.4x faster; warm allocs 42.2 MB to 8.8 MB |
+| `OLATE:10001` top-5 (fresh / warm) | 1,225.25 / 1,212.00 ms | 40.57 / 35.94 ms | 30.2x / 33.7x faster; warm allocs 65.5 MB to 13.9 MB |
+| `OLATE:10001` top-10 (fresh / warm) | 1,134.95 / 1,106.15 ms | 45.72 / 40.72 ms | 24.8x / 27.2x faster; warm allocs 66.0 MB to 12.8 MB |
+| 10 ms cancellation overshoot (after ranking pass) | 2.18 ms | 0.16 ms | 13.6x lower overshoot |
+| 30-day dev backtest (`2026-07-28..2026-08-26`, `--top 5 --detailed`) | 13,458.64 ms | 1,692.76 ms | 7.95x faster; identical output SHA-256 (`e7697d3f...`) |
+| 12-fold rolling baseline (360 dev games) | -- | ~12 s | 0/360 path mismatches vs `september-audit-rolling-public-v1.json` |
+
+Inside the fixed 250 ms budget, `finite-fast` node throughput rose by +58% at
+root, +31% on `olate-10001`, +21% on `threshold-broad-band`, and +26% on
+`fallback-tail`. All measurements above are single-machine Windows release
+runs comparing identical solver outputs; they establish speed and allocation
+improvements on the measured workloads, not a solve-score change.
+
 ## Limitations
 
 - Relaxed atomic allocation counters add overhead; allocation results are best treated as comparative workload evidence.

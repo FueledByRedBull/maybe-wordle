@@ -1,6 +1,6 @@
 [package]
 name = "maybe-wordle"
-version = "1.0.0"
+version = "1.1.0"
 description = "Wordle solver that models NYT's dated answer history instead of assuming a fixed answer list"
 license = "MIT"
 repository = "https://github.com/FueledByRedBull/maybe-wordle"
