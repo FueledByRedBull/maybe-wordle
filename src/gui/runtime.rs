@@ -81,8 +81,8 @@ pub(super) enum MaybeWordleApp {
 }
 
 impl MaybeWordleApp {
-    pub(super) fn load_or_setup(paths: ProjectPaths) -> Self {
-        let mut app = SetupApp::new(paths);
+    pub(super) fn load_or_setup(paths: ProjectPaths, repaint_ctx: Option<egui::Context>) -> Self {
+        let mut app = SetupApp::with_repaint_ctx(paths, repaint_ctx);
         app.start(SetupAction::RetryLoad);
         Self::Loading(Box::new(app))
     }
@@ -94,7 +94,8 @@ impl eframe::App for MaybeWordleApp {
             Self::Ready(app) => eframe::App::ui(app.as_mut(), ui, frame),
             Self::Loading(app) => {
                 if let Some(workspace) = app.update(ui) {
-                    let mut ready = WordleGuiApp::new(workspace);
+                    let mut ready =
+                        WordleGuiApp::with_repaint_ctx(workspace, app.repaint_ctx.clone());
                     ready.start_formal_load(app.paths.clone());
                     *self = Self::Ready(Box::new(ready));
                 }
@@ -132,10 +133,19 @@ pub(super) struct SetupApp {
     pub(super) running: bool,
     pub(super) cancel_requested: Arc<AtomicBool>,
     pub(super) receiver: Option<Receiver<SetupEvent>>,
+    pub(super) repaint_ctx: Option<egui::Context>,
 }
 
 impl SetupApp {
+    #[cfg(test)]
     pub(super) fn new(paths: ProjectPaths) -> Self {
+        Self::with_repaint_ctx(paths, None)
+    }
+
+    pub(super) fn with_repaint_ctx(
+        paths: ProjectPaths,
+        repaint_ctx: Option<egui::Context>,
+    ) -> Self {
         Self {
             paths,
             error: String::new(),
@@ -143,6 +153,7 @@ impl SetupApp {
             running: false,
             cancel_requested: Arc::new(AtomicBool::new(false)),
             receiver: None,
+            repaint_ctx,
         }
     }
 
@@ -153,11 +164,18 @@ impl SetupApp {
         self.cancel_requested = Arc::new(AtomicBool::new(false));
         let cancelled = Arc::clone(&self.cancel_requested);
         let paths = self.paths.clone();
+        let repaint_ctx = self.repaint_ctx.clone();
         let (sender, receiver) = mpsc::channel();
         self.receiver = Some(receiver);
         self.running = true;
         self.error.clear();
         self.progress = format!("{}…", action.label());
+        let send_event = move |event: SetupEvent| {
+            let _ = sender.send(event);
+            if let Some(ctx) = &repaint_ctx {
+                ctx.request_repaint();
+            }
+        };
         let spawn_result = thread::Builder::new()
             .name("maybe-wordle-setup".to_string())
             .stack_size(SOLVER_THREAD_STACK_BYTES)
@@ -167,14 +185,14 @@ impl SetupApp {
                     let config = PriorConfig::load_or_create(&paths.config_prior)?;
                     match action {
                         SetupAction::SyncAndBuild => {
-                            let _ = sender.send(SetupEvent::Progress(
+                            send_event(SetupEvent::Progress(
                                 "Syncing NYT history. You can keep using other apps.".to_string(),
                             ));
                             let summary = sync_nyt_history_cancellable(&paths, &config, Solver::today(), &|| cancelled.load(Ordering::Acquire))?;
                             if summary.cancelled || cancelled.load(Ordering::Acquire) {
                                 anyhow::bail!("setup cancelled after history sync");
                             }
-                            let _ = sender.send(SetupEvent::Progress(format!(
+                            send_event(SetupEvent::Progress(format!(
                                 "Sync: {} attempted, {} fetched, {} applied, {} retained; {} failed and {} missing dates. Coverage {}. Building local model…",
                                 summary.attempted, summary.fetched, summary.applied, summary.retained,
                                 summary.failures.len(), summary.missing_dates.len(),
@@ -183,7 +201,7 @@ impl SetupApp {
                             build_model_artifacts(&paths, &config, Solver::today())?;
                         }
                         SetupAction::BuildLocal => {
-                            let _ = sender.send(SetupEvent::Progress(
+                            send_event(SetupEvent::Progress(
                                 "Building model from the local seed and history files…".to_string(),
                             ));
                             build_model_artifacts(&paths, &config, Solver::today())?;
@@ -198,7 +216,7 @@ impl SetupApp {
                     Ok(workspace)
                 })()
                 .map_err(|error| format!("{error:#}"));
-                let _ = sender.send(SetupEvent::Complete(Box::new(result)));
+                send_event(SetupEvent::Complete(Box::new(result)));
             });
         if let Err(error) = spawn_result {
             self.receiver = None;
@@ -247,7 +265,12 @@ impl SetupApp {
             }
         }
         if self.running {
-            ui.ctx().request_repaint_after(Duration::from_millis(100));
+            let poll_interval = if self.repaint_ctx.is_some() {
+                Duration::from_millis(250)
+            } else {
+                Duration::from_millis(100)
+            };
+            ui.ctx().request_repaint_after(poll_interval);
         }
 
         egui::CentralPanel::default()
@@ -341,41 +364,74 @@ pub(super) struct LatestWorkerQueue {
     pub(super) test_cancel_hook: Option<Arc<dyn Fn(u64) + Send + Sync>>,
 }
 
+#[derive(Default)]
+pub(super) struct LatestWorkerControl {
+    pub(super) queue: Mutex<LatestWorkerQueue>,
+    pub(super) ready: Condvar,
+    pub(super) latest_generation: AtomicU64,
+    pub(super) shutdown: AtomicBool,
+    pub(super) formal_solver: RwLock<Option<FormalPolicyRuntime>>,
+    #[cfg(test)]
+    pub(super) has_test_cancel_hook: AtomicBool,
+}
+
 pub(super) struct LatestWorkerDispatcher {
-    pub(super) shared: Arc<(Mutex<LatestWorkerQueue>, Condvar)>,
+    pub(super) shared: Arc<LatestWorkerControl>,
 }
 
 impl LatestWorkerDispatcher {
     pub(super) fn cancel(&self, generation: u64) {
-        let (lock, ready) = &*self.shared;
-        if let Ok(mut queue) = lock.lock() {
+        self.shared
+            .latest_generation
+            .store(generation, Ordering::Release);
+        if let Ok(mut queue) = self.shared.queue.lock() {
             queue.latest_generation = generation;
             queue.pending = None;
-            ready.notify_all();
+            self.shared.ready.notify_all();
         }
     }
 
     pub(super) fn send(&self, request: WorkerRequest) -> Result<()> {
-        let (lock, ready) = &*self.shared;
-        let mut queue = lock
+        let mut queue = self
+            .shared
+            .queue
             .lock()
             .map_err(|_| anyhow::anyhow!("suggestion worker queue is poisoned"))?;
         if queue.shutdown {
             anyhow::bail!("suggestion workers have stopped");
         }
+        self.shared
+            .latest_generation
+            .store(request.generation, Ordering::Release);
         queue.latest_generation = request.generation;
         queue.pending = Some(request);
-        ready.notify_one();
+        self.shared.ready.notify_one();
         Ok(())
+    }
+
+    pub(super) fn set_formal_solver(&self, runtime: FormalPolicyRuntime) {
+        if let Ok(mut slot) = self.shared.formal_solver.write() {
+            *slot = Some(runtime);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_test_cancel_hook(&self, hook: Arc<dyn Fn(u64) + Send + Sync>) {
+        if let Ok(mut queue) = self.shared.queue.lock() {
+            queue.test_cancel_hook = Some(hook);
+            self.shared
+                .has_test_cancel_hook
+                .store(true, Ordering::Release);
+        }
     }
 }
 
 impl Drop for LatestWorkerDispatcher {
     fn drop(&mut self) {
-        let (lock, ready) = &*self.shared;
-        if let Ok(mut queue) = lock.lock() {
+        self.shared.shutdown.store(true, Ordering::Release);
+        if let Ok(mut queue) = self.shared.queue.lock() {
             queue.shutdown = true;
-            ready.notify_all();
+            self.shared.ready.notify_all();
         }
     }
 }
@@ -572,7 +628,11 @@ impl WordleGuiApp {
     }
 
     pub(super) fn retry_worker(&mut self) {
-        let worker = spawn_worker(self.predictive_solver.clone(), self.formal_solver.clone());
+        let worker = spawn_worker_with_repaint(
+            self.predictive_solver.clone(),
+            self.formal_solver.clone(),
+            self.repaint_ctx.clone(),
+        );
         self.install_worker(worker);
     }
 
@@ -596,6 +656,7 @@ impl WordleGuiApp {
         let (sender, receiver) = mpsc::channel();
         self.formal_receiver = Some(receiver);
         let cancelled = Arc::clone(&self.formal_cancel);
+        let repaint_ctx = self.repaint_ctx.clone();
         if let Err(error) = thread::Builder::new()
             .name("maybe-wordle-formal-load".into())
             .stack_size(SOLVER_THREAD_STACK_BYTES)
@@ -611,6 +672,9 @@ impl WordleGuiApp {
                 .map_err(|error| format!("{error:#}"));
                 if !cancelled.load(Ordering::Acquire) {
                     let _ = sender.send(result);
+                    if let Some(ctx) = &repaint_ctx {
+                        ctx.request_repaint();
+                    }
                 }
             })
         {
@@ -634,9 +698,16 @@ impl WordleGuiApp {
         self.formal_receiver = None;
         match result {
             Ok(Some(runtime)) => {
-                self.formal_solver = Some(runtime);
+                self.formal_solver = Some(runtime.clone());
                 self.formal_availability = FormalAvailability::Ready;
-                self.retry_worker();
+                if let Some(sender) = &self.request_sender {
+                    sender.set_formal_solver(runtime);
+                    if self.mode == GuiSolverMode::FormalOptimal {
+                        self.schedule_recompute();
+                    }
+                } else {
+                    self.retry_worker();
+                }
             }
             Ok(None) => self.formal_availability = FormalAvailability::Absent,
             Err(error) => self.formal_availability = FormalAvailability::Unavailable(error),
@@ -650,11 +721,23 @@ impl Drop for WordleGuiApp {
     }
 }
 
+#[cfg(test)]
 pub(super) fn spawn_worker(
     predictive_solver: Solver,
     formal_solver: Option<FormalPolicyRuntime>,
 ) -> Result<(LatestWorkerDispatcher, Receiver<WorkerResponse>)> {
-    let shared = Arc::new((Mutex::new(LatestWorkerQueue::default()), Condvar::new()));
+    spawn_worker_with_repaint(predictive_solver, formal_solver, None)
+}
+
+pub(super) fn spawn_worker_with_repaint(
+    predictive_solver: Solver,
+    formal_solver: Option<FormalPolicyRuntime>,
+    repaint_ctx: Option<egui::Context>,
+) -> Result<(LatestWorkerDispatcher, Receiver<WorkerResponse>)> {
+    let shared = Arc::new(LatestWorkerControl {
+        formal_solver: RwLock::new(formal_solver),
+        ..Default::default()
+    });
     let worker_shared = Arc::clone(&shared);
     let (response_sender, response_receiver) = mpsc::channel::<WorkerResponse>();
     thread::Builder::new()
@@ -663,13 +746,12 @@ pub(super) fn spawn_worker(
         .spawn(move || {
             loop {
                 let request = {
-                    let (lock, ready) = &*worker_shared;
-                    let mut queue = match lock.lock() {
+                    let mut queue = match worker_shared.queue.lock() {
                         Ok(queue) => queue,
                         Err(_) => return,
                     };
                     while queue.pending.is_none() && !queue.shutdown {
-                        queue = match ready.wait(queue) {
+                        queue = match worker_shared.ready.wait(queue) {
                             Ok(queue) => queue,
                             Err(_) => return,
                         };
@@ -680,18 +762,29 @@ pub(super) fn spawn_worker(
                     queue.pending.take().expect("pending request")
                 };
                 let cancelled = || worker_request_cancelled(&worker_shared, request.generation);
-                let payload = compute_worker_payload(
-                    &predictive_solver,
-                    formal_solver.as_ref(),
-                    &request,
-                    &cancelled,
-                )
+                let payload = if request.mode == GuiSolverMode::FormalOptimal {
+                    let formal_guard = match worker_shared.formal_solver.read() {
+                        Ok(guard) => guard,
+                        Err(_) => return,
+                    };
+                    compute_worker_payload(
+                        &predictive_solver,
+                        formal_guard.as_ref(),
+                        &request,
+                        &cancelled,
+                    )
+                } else {
+                    compute_worker_payload(&predictive_solver, None, &request, &cancelled)
+                }
                 .map_err(|error| format!("{error:#}"));
                 if response_sender
                     .send(WorkerResponse { request, payload })
                     .is_err()
                 {
                     return;
+                }
+                if let Some(ctx) = &repaint_ctx {
+                    ctx.request_repaint();
                 }
             }
         })
@@ -781,22 +874,17 @@ pub(super) fn compute_worker_payload(
     }
 }
 
-pub(super) fn worker_request_cancelled(
-    shared: &Arc<(Mutex<LatestWorkerQueue>, Condvar)>,
-    generation: u64,
-) -> bool {
-    let (lock, _) = &**shared;
+pub(super) fn worker_request_cancelled(shared: &Arc<LatestWorkerControl>, generation: u64) -> bool {
     #[cfg(test)]
-    let test_cancel_hook = match lock.lock() {
-        Ok(queue) => queue.test_cancel_hook.clone(),
-        Err(_) => return true,
-    };
-    #[cfg(test)]
-    if let Some(hook) = test_cancel_hook {
-        hook(generation);
+    if shared.has_test_cancel_hook.load(Ordering::Acquire) {
+        let test_cancel_hook = match shared.queue.lock() {
+            Ok(queue) => queue.test_cancel_hook.clone(),
+            Err(_) => return true,
+        };
+        if let Some(hook) = test_cancel_hook {
+            hook(generation);
+        }
     }
-    match lock.lock() {
-        Ok(queue) => queue.shutdown || queue.latest_generation != generation,
-        Err(_) => true,
-    }
+    shared.shutdown.load(Ordering::Acquire)
+        || shared.latest_generation.load(Ordering::Acquire) != generation
 }
