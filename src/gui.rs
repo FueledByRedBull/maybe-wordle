@@ -12,8 +12,8 @@ use runtime::*;
 use std::{
     path::PathBuf,
     sync::{
-        Arc, Condvar, Mutex,
-        atomic::{AtomicBool, Ordering},
+        Arc, Condvar, Mutex, RwLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Receiver},
     },
     thread,
@@ -59,7 +59,12 @@ pub fn run_gui(root: PathBuf) -> Result<()> {
     eframe::run_native(
         "Maybe Wordle",
         native_options,
-        Box::new(move |_cc| Ok(Box::new(MaybeWordleApp::load_or_setup(paths)))),
+        Box::new(move |cc| {
+            Ok(Box::new(MaybeWordleApp::load_or_setup(
+                paths,
+                Some(cc.egui_ctx.clone()),
+            )))
+        }),
     )
     .map_err(|error| anyhow::anyhow!(error.to_string()))
 }
@@ -245,6 +250,7 @@ struct WordleGuiApp {
     selected_suggestion: Option<String>,
     request_sender: Option<LatestWorkerDispatcher>,
     response_receiver: Receiver<WorkerResponse>,
+    repaint_ctx: Option<egui::Context>,
     latest_generation: u64,
     current_request: Option<WorkerRequest>,
     computing: bool,
@@ -275,14 +281,20 @@ impl WordleGuiApp {
         }
     }
 
+    #[cfg(test)]
     fn new(workspace: LoadedWorkspace) -> Self {
+        Self::with_repaint_ctx(workspace, None)
+    }
+
+    fn with_repaint_ctx(workspace: LoadedWorkspace, repaint_ctx: Option<egui::Context>) -> Self {
         let LoadedWorkspace {
             config,
             predictive_solver,
         } = workspace;
         let date_text = Solver::today().format("%Y-%m-%d").to_string();
         let mode = GuiSolverMode::Predictive;
-        let worker = spawn_worker(predictive_solver.clone(), None);
+        let worker =
+            spawn_worker_with_repaint(predictive_solver.clone(), None, repaint_ctx.clone());
         let mut app = Self {
             config,
             predictive_solver,
@@ -321,6 +333,7 @@ impl WordleGuiApp {
             selected_suggestion: None,
             request_sender: None,
             response_receiver: mpsc::channel().1,
+            repaint_ctx,
             latest_generation: 0,
             current_request: None,
             computing: false,
@@ -451,7 +464,12 @@ impl eframe::App for WordleGuiApp {
             self.apply_board_action(BoardAction::Reset);
         }
         if self.computing || self.formal_receiver.is_some() {
-            ctx.request_repaint_after(Duration::from_millis(50));
+            let poll_interval = if self.repaint_ctx.is_some() {
+                Duration::from_millis(250)
+            } else {
+                Duration::from_millis(50)
+            };
+            ctx.request_repaint_after(poll_interval);
         }
         egui::CentralPanel::default()
             .frame(
@@ -842,7 +860,7 @@ const FORMAL_UNAVAILABLE_TEXT: &str = "Formal artifacts missing; run build-optim
 #[cfg(test)]
 mod tests {
     use std::sync::{
-        Arc, Condvar, Mutex,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering},
         mpsc,
     };
@@ -856,8 +874,8 @@ mod tests {
     use super::{
         BoardAction, BoardDraft, FiniteSearchCandidate, FiniteSearchQuality, FiniteSearchReason,
         FiniteSearchResult, GuiSearchProfile, GuiSolverMode, GuiStatus, GuiSurfaceState,
-        LatestWorkerDispatcher, LatestWorkerQueue, Solver, Suggestion, WorkerPayload,
-        WorkerRequest, feedback_accessible_label, feedback_marker, finite_quality_label,
+        LatestWorkerDispatcher, Solver, Suggestion, WorkerPayload, WorkerRequest,
+        feedback_accessible_label, feedback_marker, finite_quality_label,
         format_finite_expected_attempts, format_finite_failure_risk, gui_surface_state,
         is_compact_layout, predictive_finite_banner_text, predictive_registry_summary,
         predictive_reply_book_text, predictive_response_status, reduce_board_draft, spawn_worker,
@@ -1085,7 +1103,7 @@ mod tests {
         app.retry_worker();
         let shared = Arc::clone(&app.request_sender.as_ref().unwrap().shared);
         let poisoned = std::thread::spawn(move || {
-            let _guard = shared.0.lock().unwrap();
+            let _guard = shared.queue.lock().unwrap();
             panic!("injected queue poison");
         });
         assert!(poisoned.join().is_err());
@@ -1515,7 +1533,7 @@ mod tests {
 
     #[test]
     fn latest_worker_queue_replaces_obsolete_pending_request() {
-        let shared = Arc::new((Mutex::new(LatestWorkerQueue::default()), Condvar::new()));
+        let shared = Arc::new(super::LatestWorkerControl::default());
         let dispatcher = LatestWorkerDispatcher {
             shared: Arc::clone(&shared),
         };
@@ -1531,12 +1549,13 @@ mod tests {
         };
         dispatcher.send(request(4)).expect("first request");
         dispatcher.send(request(5)).expect("replacement request");
-        let queue = shared.0.lock().expect("queue");
+        let queue = shared.queue.lock().expect("queue");
         assert_eq!(
             queue.pending.as_ref().map(|request| request.generation),
             Some(5)
         );
         assert_eq!(queue.latest_generation, 5);
+        assert_eq!(shared.latest_generation.load(AtomicOrdering::Acquire), 5);
     }
 
     #[test]
@@ -1595,11 +1614,7 @@ mod tests {
             }
         });
         let (dispatcher, receiver) = spawn_worker(solver, None).expect("worker spawn");
-        {
-            let (lock, _) = &*dispatcher.shared;
-            let mut queue = lock.lock().expect("queue");
-            queue.test_cancel_hook = Some(hook);
-        }
+        dispatcher.set_test_cancel_hook(hook);
 
         let mut first_request = predictive_worker_request(1, GuiSearchProfile::FiniteStrong);
         first_request.observations.clear();
@@ -1720,20 +1735,65 @@ mod tests {
 
     #[test]
     fn worker_cancellation_tracks_newer_generation_and_shutdown() {
-        let shared = Arc::new((Mutex::new(LatestWorkerQueue::default()), Condvar::new()));
-        shared.0.lock().expect("queue").latest_generation = 4;
+        let shared = Arc::new(super::LatestWorkerControl::default());
+        shared.latest_generation.store(4, AtomicOrdering::Release);
         assert!(!worker_request_cancelled(&shared, 4));
-        {
-            let mut queue = shared.0.lock().expect("queue");
-            queue.latest_generation = 5;
-        }
+        shared.latest_generation.store(5, AtomicOrdering::Release);
         assert!(worker_request_cancelled(&shared, 4));
         assert!(!worker_request_cancelled(&shared, 5));
-        {
-            let mut queue = shared.0.lock().expect("queue");
-            queue.shutdown = true;
-        }
+        shared.shutdown.store(true, AtomicOrdering::Release);
         assert!(worker_request_cancelled(&shared, 5));
+    }
+
+    #[test]
+    fn formal_load_completion_updates_worker_without_cancelling_predictive_work() {
+        let (_solver, root) = worker_fixture_solver();
+        let paths = crate::data::ProjectPaths::new(root.path());
+        let formal_dir = root.path().join(format!(
+            "data/formal/{}",
+            crate::formal::DEFAULT_FORMAL_MODEL_ID
+        ));
+        std::fs::create_dir_all(&formal_dir).expect("formal dir");
+        std::fs::write(formal_dir.join("prior.toml"), "kind = \"uniform\"\n").expect("prior");
+        let _ = crate::formal::build_optimal_policy(&paths, crate::formal::DEFAULT_FORMAL_MODEL_ID)
+            .expect("build toy formal policy");
+        let runtime = crate::formal::FormalPolicyRuntime::load(
+            &paths,
+            crate::formal::DEFAULT_FORMAL_MODEL_ID,
+        )
+        .expect("load toy formal policy");
+
+        let workspace = super::load_workspace(&paths).expect("workspace");
+        let mut app = super::WordleGuiApp::new(workspace);
+        let generation_before = app.latest_generation;
+        let shared_before = Arc::clone(&app.request_sender.as_ref().expect("worker").shared);
+
+        let (sender, receiver) = mpsc::channel();
+        sender.send(Ok(Some(runtime))).expect("send loaded formal");
+        app.formal_receiver = Some(receiver);
+        app.drain_formal_load();
+
+        assert_eq!(app.formal_availability, super::FormalAvailability::Ready);
+        assert!(app.formal_solver.is_some());
+        assert_eq!(
+            app.latest_generation, generation_before,
+            "formal load completion must not restart or cancel an active predictive request"
+        );
+        assert!(
+            !worker_request_cancelled(&shared_before, generation_before),
+            "existing worker and generation must stay live"
+        );
+        assert!(
+            shared_before
+                .formal_solver
+                .read()
+                .expect("formal slot")
+                .is_some(),
+            "loaded formal runtime must be installed into the existing worker"
+        );
+
+        drop(app);
+        drop(root);
     }
 
     #[test]
@@ -2039,6 +2099,7 @@ mod tests {
                 selected_suggestion: None,
                 request_sender: Some(request_sender),
                 response_receiver,
+                repaint_ctx: None,
                 latest_generation: 0,
                 current_request: None,
                 computing: false,
@@ -2242,6 +2303,7 @@ mod tests {
             selected_suggestion: None,
             request_sender: Some(request_sender),
             response_receiver,
+            repaint_ctx: None,
             latest_generation: 0,
             current_request: None,
             computing: false,
