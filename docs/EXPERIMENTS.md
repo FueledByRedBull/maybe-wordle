@@ -351,6 +351,44 @@ recorded builds, not the audit build (see the [release ledger](./SEPTEMBER_RELEA
 
 The equations, domains, exact-versus-heuristic boundaries, coupling audit, and verification map are documented in [`docs/PREDICTIVE_MATH.md`](./PREDICTIVE_MATH.md).
 
+## December 2026 opt-in tail and routing experiments
+
+In December 2026, two opt-in configuration mechanisms (`[fallback_tier]` and
+`[effective_routing]`) and a `pool-file` floor-analysis mode in
+`scripts/floor_analysis.py` were implemented and tested strictly on the 12
+allowed development folds through 2026-08-26 (360 games). The reserved
+2026-08-28 through 2026-09-26 seal was not accessed, and `config/prior.toml`
+was left unchanged.
+
+- **Unlisted tail structure and floor check:** Across the 50 pre-cutoff NYT
+  answers outside `data/seed/candidate_answers.txt`, an external 2023-07-05
+  snapshot of WordleBot's ~3,158-word curated pool (~856 extra words beyond the
+  seed list, kept outside git) contained 49/50, whereas open pre-Wordle English
+  frequency cutoffs did not isolate the new-word tier nearly as cleanly.
+  Recomputing the exact floor with `scripts/floor_analysis.py pool-file` showed
+  that even an ~856-word unlisted pool still leaves the 360-game lower bound
+  near `~3.02`, confirming that sub-three remains out of reach.
+- **Development 12-fold gameplay results (vs unchanged baseline `3.1944`, 360/360 solved, 0 failures):**
+  - External 2023-07-05 856-word tier (`wb856-s90-act12`, kept outside git):
+    `3.1500` (`-0.0444`, 95% CI `[-0.0806, -0.0111]`, 23W/326T/11L, 0 failures;
+    28 development new-word days improved from `4.429` to `3.857`).
+  - Open pre-Wordle frequency lists without external WordleBot data did not
+    reach significance (`Norvig2009`: `3.1861`; `OpenSub2018`: `3.1972`).
+  - Open `[effective_routing]` alone (`eff98-cap256`, no external list):
+    `3.1778` (`-0.0167`, 95% CI `[-0.0444, +0.0139]`, 19W/328T/13L, 0 failures,
+    p95 `18.3 ms`); positive direction on never-used answers (`967 -> 961`),
+    but the interval includes zero.
+  - Combined external 856-word tier plus `fallback_active`-guarded
+    `[effective_routing]` (`wb856-s90-eff98-guarded`): `3.1528` (`-0.0417`,
+    95% CI `[-0.0778, -0.0056]`, 32W/309T/19L, 0 failures, 18.3 s total, p95
+    `18.3 ms`). The `fallback_active` guard eliminated a 157 s fold-3 fallback
+    latency spike (`157 s -> 1.4 s`).
+
+Because the statistically significant gain depends on an external NYT
+WordleBot-derived list that is not redistributed in this repository, and the
+open-list variants do not cross promotion thresholds, `config/prior.toml` stays
+at selected v20 and both levers remain opt-in.
+
 ## GUI behaviour and verification history
 
 The notes in this section were written in September 2026 about the builds of
@@ -409,3 +447,30 @@ of that day gave the same results.
   wgpu renderer.
 
 Not done: a screen-reader pass with Narrator or NVDA.
+
+### December 2026 GUI redesign and verification (v1.1.0)
+
+In v1.1.0 the desktop interface was redesigned around a centralized visual
+system (`src/gui/theme.rs`, documented in [DESIGN.md](../DESIGN.md)):
+
+- **Visual and workflow updates:** dark forest top navigation bar (`Play`,
+  `Policy`, `Diagnostics`, `Formal lab`), warm-alabaster canvas with single-layer
+  white cards, unified interactive 5x6 Wordle board (clicking active-row tiles
+  cycles feedback directly, removing the duplicate standalone feedback row),
+  consolidated recommendations card with one-click `Use guess` and per-row
+  `Use` triggers, and progressive disclosure for `Move details & evidence`,
+  `Surviving candidates`, and optional finite search controls.
+- **Responsiveness fixes:** lock-free atomic cancellation checks, immediate
+  `request_repaint()` wakeups on worker completion, and in-place attachment of
+  optional formal artifacts without restarting the predictive worker.
+- **Verification completed in v1.1.0:** automated palette contrast tests
+  (`theme_palette_meets_wcag_aa_text_and_control_contrast`) enforcing >= 4.5:1
+  text and >= 3.0:1 control contrast, headless `egui` layout/AccessKit/wrapping
+  regression tests (42 GUI tests covering narrow `560x620` and `135%` text
+  scaling, drawer interactions, and `Use guess` loading), and visual inspection
+  of six pixel-exact headless renders (`Play` Turn 1, midgame `CRANE 01210`,
+  expanded drawers, `600px` narrow layout, `Policy`, `Diagnostics`).
+
+Still open after v1.1.0: a fresh native Windows UI Automation / desktop-capture
+re-check of the redesigned layout, native Linux/macOS GUI checks, and a live
+screen-reader spoken-output pass with Narrator or NVDA.
