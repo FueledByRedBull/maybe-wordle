@@ -106,6 +106,10 @@ fn default_true() -> bool {
     true
 }
 
+fn is_true(value: &bool) -> bool {
+    *value
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FallbackTierConfig {
     /// Newline-delimited five-letter word list prioritized inside the unlisted fallback tail.
@@ -117,6 +121,24 @@ pub struct FallbackTierConfig {
     /// under `uniform_over_support`.
     #[serde(default = "default_true")]
     pub preserve_on_core_exhaustion: bool,
+    /// Optional fraction in `(0, 1)` of modeled primary mass allocated to unlisted Tier-1
+    /// words while keeping Tier-2 unlisted words dormant in `fallback_surviving`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_mass_share: Option<f64>,
+    /// When `primary_mass_share` is set, defer Tier-1 promotion until after Turn 1 feedback so
+    /// the Turn-1 proxy opener is chosen on the core seed distribution instead of shifting under
+    /// unweighted bucket-size terms. Defaults to `true`.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub promote_after_first_turn: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EffectiveRoutingConfig {
+    /// Cumulative posterior mass coverage in `(0, 1]` used to count effective survivors when
+    /// routing into `Exact(Pooled)` or `Lookahead`.
+    pub mass_coverage: f64,
+    /// Upper cap on raw `state.surviving.len()` eligible for effective-mass promotion.
+    pub raw_survivor_cap: usize,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -195,6 +217,8 @@ pub struct PriorConfig {
     pub recovery: RecoveryPolicy,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback_tier: Option<FallbackTierConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_routing: Option<EffectiveRoutingConfig>,
     pub manual_weights: BTreeMap<String, f64>,
 }
 
@@ -273,6 +297,7 @@ impl Default for PriorConfig {
             proxy_small_state_lower_bound_threshold: 12,
             recovery: RecoveryPolicy::default(),
             fallback_tier: None,
+            effective_routing: None,
             manual_weights: BTreeMap::new(),
         }
     }
@@ -699,19 +724,28 @@ mode = "strict"
     fn fallback_tier_is_omitted_by_default_and_round_trips_when_set() {
         let default_toml = toml::to_string_pretty(&PriorConfig::default()).expect("serialize");
         assert!(!default_toml.contains("fallback_tier"));
+        assert!(!default_toml.contains("effective_routing"));
 
         let config = PriorConfig {
             fallback_tier: Some(super::FallbackTierConfig {
                 words_path: std::path::PathBuf::from("target/audit-work/tier1.txt"),
                 tier_mass_share: 0.9,
                 preserve_on_core_exhaustion: true,
+                primary_mass_share: Some(0.08),
+                promote_after_first_turn: true,
+            }),
+            effective_routing: Some(super::EffectiveRoutingConfig {
+                mass_coverage: 0.95,
+                raw_survivor_cap: 256,
             }),
             ..PriorConfig::default()
         };
         let encoded = toml::to_string_pretty(&config).expect("encode fallback tier");
         assert!(encoded.contains("[fallback_tier]"));
+        assert!(encoded.contains("[effective_routing]"));
         let decoded: PriorConfig = toml::from_str(&encoded).expect("decode fallback tier");
         assert_eq!(decoded.fallback_tier, config.fallback_tier);
+        assert_eq!(decoded.effective_routing, config.effective_routing);
 
         let partial = r#"
 [fallback_tier]
@@ -723,6 +757,7 @@ tier_mass_share = 0.85
         assert_eq!(tier.words_path, std::path::PathBuf::from("tier.txt"));
         assert_eq!(tier.tier_mass_share, 0.85);
         assert!(tier.preserve_on_core_exhaustion);
+        assert_eq!(tier.primary_mass_share, None);
     }
 
     #[test]

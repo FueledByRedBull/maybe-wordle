@@ -159,7 +159,62 @@ impl Solver {
             }
         }
         fallback_surviving.sort_unstable();
-        if !fallback_surviving.is_empty() {
+
+        // Optional Accuracy #1 lever: promote unlisted Tier-1 words into modeled primary support
+        // while keeping Tier-2 obscure words dormant in fallback. When `promote_after_first_turn`
+        // is true (default), Tier-1 words keep their calibrated weights in `recovery_weights` and
+        // enter `surviving` on the first `apply_feedback`, leaving Turn-1 opener selection intact.
+        let mut tier1_weights_calibrated = false;
+        if let (Some(tier), Some(mask)) = (
+            self.config.fallback_tier.as_ref(),
+            self.fallback_tier_mask.as_deref(),
+        ) && let Some(primary_share) = tier.primary_mass_share
+            && modeled_total_weight > 0.0
+        {
+            let mut promoted = Vec::new();
+            let mut dormant_tier2 = Vec::with_capacity(fallback_surviving.len());
+            for index in &fallback_surviving {
+                if mask[*index] {
+                    promoted.push(*index);
+                } else {
+                    dormant_tier2.push(*index);
+                }
+            }
+            if !promoted.is_empty() {
+                let tier1_total_weight =
+                    modeled_total_weight * (primary_share / (1.0 - primary_share));
+                let tier1_word_weight = tier1_total_weight / promoted.len() as f64;
+                let prior_mass = self.config.fallback_prior_mass.clamp(0.0, 0.999_999);
+                let tier2_mass = (prior_mass * (1.0 - tier.tier_mass_share)).clamp(1e-9, 0.999_999);
+                let combined_primary = modeled_total_weight + tier1_total_weight;
+                let tier2_word_weight = if dormant_tier2.is_empty() {
+                    0.0
+                } else {
+                    combined_primary * (tier2_mass / (1.0 - tier2_mass))
+                        / dormant_tier2.len() as f64
+                };
+                for &index in &promoted {
+                    recovery_weights[index] = tier1_word_weight;
+                }
+                for &index in &dormant_tier2 {
+                    recovery_weights[index] = tier2_word_weight;
+                }
+                if !tier.promote_after_first_turn {
+                    for &index in &promoted {
+                        modeled_weights[index] = tier1_word_weight;
+                        weights[index] = tier1_word_weight;
+                    }
+                    supported_survivors.extend(promoted);
+                    supported_survivors.sort_unstable();
+                    modeled_total_weight += tier1_total_weight;
+                    total_weight += tier1_total_weight;
+                    fallback_surviving = dormant_tier2;
+                }
+                tier1_weights_calibrated = true;
+            }
+        }
+
+        if !fallback_surviving.is_empty() && !tier1_weights_calibrated {
             let prior_mass = self.config.fallback_prior_mass.clamp(0.0, 0.999_999);
             if let (Some(tier), Some(mask)) = (
                 self.config.fallback_tier.as_ref(),
@@ -330,6 +385,27 @@ impl Solver {
                 );
             }
             return Ok(());
+        }
+        if !state.fallback_active
+            && let (Some(tier), Some(mask)) = (
+                self.config.fallback_tier.as_ref(),
+                self.fallback_tier_mask.as_deref(),
+            )
+            && tier.primary_mass_share.is_some()
+            && tier.promote_after_first_turn
+            && state.fallback_surviving.iter().any(|&index| mask[index])
+        {
+            let mut remaining_tier2 = Vec::with_capacity(state.fallback_surviving.len());
+            for index in std::mem::take(&mut state.fallback_surviving) {
+                if mask[index] {
+                    state.modeled_weights[index] = state.recovery_weights[index];
+                    state.surviving.push(index);
+                } else {
+                    remaining_tier2.push(index);
+                }
+            }
+            state.surviving.sort_unstable();
+            state.fallback_surviving = remaining_tier2;
         }
         if state.surviving.is_empty() && !state.fallback_surviving.is_empty() {
             state.surviving = std::mem::take(&mut state.fallback_surviving);
