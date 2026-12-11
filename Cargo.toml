@@ -32,3 +32,7 @@ harness = false
 [[bench]]
 name = "performance_profile"
 harness = false
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

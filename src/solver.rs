@@ -35,8 +35,8 @@ use crate::{
         PredictiveSuggestionMode, RecoveryMode,
     },
     scoring::{
-        ALL_GREEN_PATTERN, PATTERN_SPACE, decode_feedback, format_feedback_letters, parse_feedback,
-        score_guess,
+        ALL_GREEN_PATTERN, PATTERN_SPACE, WORD_LENGTH, decode_feedback, format_feedback_letters,
+        parse_feedback, score_guess, score_guess_bytes,
     },
 };
 
@@ -1256,6 +1256,73 @@ pub struct SolverData {
     pub history_dates: Vec<NytDailyEntry>,
     pattern_table: PatternTable,
     guess_index: HashMap<String, usize>,
+    answer_to_guess: Vec<Option<usize>>,
+    guess_bytes: Vec<[u8; WORD_LENGTH]>,
+    answer_bytes: Vec<[u8; WORD_LENGTH]>,
+}
+
+fn word_to_bytes(word: &str) -> [u8; WORD_LENGTH] {
+    let bytes = word.as_bytes();
+    if bytes.len() == WORD_LENGTH {
+        [bytes[0], bytes[1], bytes[2], bytes[3], bytes[4]]
+    } else {
+        let mut out = [b'a'; WORD_LENGTH];
+        for (slot, &byte) in out.iter_mut().zip(bytes.iter()) {
+            *slot = byte;
+        }
+        out
+    }
+}
+
+impl SolverData {
+    fn new(
+        guesses: Vec<String>,
+        answers: Vec<AnswerRecord>,
+        primary_answer_count: usize,
+        history_dates: Vec<NytDailyEntry>,
+        pattern_table: PatternTable,
+        guess_index: HashMap<String, usize>,
+    ) -> Self {
+        let answer_to_guess = answers
+            .iter()
+            .map(|answer| guess_index.get(&answer.word).copied())
+            .collect();
+        let guess_bytes = guesses.iter().map(|word| word_to_bytes(word)).collect();
+        let answer_bytes = answers
+            .iter()
+            .map(|answer| word_to_bytes(&answer.word))
+            .collect();
+        Self {
+            guesses,
+            answers,
+            primary_answer_count,
+            history_dates,
+            pattern_table,
+            guess_index,
+            answer_to_guess,
+            guess_bytes,
+            answer_bytes,
+        }
+    }
+
+    #[cfg(test)]
+    fn rebuild_derived_indexes(&mut self) {
+        self.answer_to_guess = self
+            .answers
+            .iter()
+            .map(|answer| self.guess_index.get(&answer.word).copied())
+            .collect();
+        self.guess_bytes = self
+            .guesses
+            .iter()
+            .map(|word| word_to_bytes(word))
+            .collect();
+        self.answer_bytes = self
+            .answers
+            .iter()
+            .map(|answer| word_to_bytes(&answer.word))
+            .collect();
+    }
 }
 
 impl std::ops::Deref for Solver {
@@ -1267,10 +1334,36 @@ impl std::ops::Deref for Solver {
 }
 
 #[cfg(test)]
+struct SolverDataMut<'a>(&'a mut SolverData);
+
+#[cfg(test)]
+impl std::ops::Deref for SolverDataMut<'_> {
+    type Target = SolverData;
+
+    fn deref(&self) -> &Self::Target {
+        self.0
+    }
+}
+
+#[cfg(test)]
+impl std::ops::DerefMut for SolverDataMut<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.0
+    }
+}
+
+#[cfg(test)]
+impl Drop for SolverDataMut<'_> {
+    fn drop(&mut self) {
+        self.0.rebuild_derived_indexes();
+    }
+}
+
+#[cfg(test)]
 impl Solver {
-    fn data_mut(&mut self) -> &mut SolverData {
+    fn data_mut(&mut self) -> SolverDataMut<'_> {
         *self.identity_cache.get_mut().expect("test identity cache") = Default::default();
-        Arc::make_mut(&mut self.data)
+        SolverDataMut(Arc::make_mut(&mut self.data))
     }
 }
 
@@ -1627,11 +1720,15 @@ impl GuessMetricScratch {
 }
 
 impl Solver {
+    #[inline]
     fn answer_pattern(&self, guess_index: usize, answer_index: usize) -> u8 {
         if answer_index < self.primary_answer_count {
             self.pattern_table.get(guess_index, answer_index)
         } else {
-            score_guess(&self.guesses[guess_index], &self.answers[answer_index].word)
+            score_guess_bytes(
+                &self.guess_bytes[guess_index],
+                &self.answer_bytes[answer_index],
+            )
         }
     }
 
@@ -1681,14 +1778,14 @@ impl Solver {
             config: config.clone(),
             mode,
             variant: model.variant,
-            data: std::sync::Arc::new(crate::solver::SolverData {
-                guesses: model.guesses,
-                answers: model.answers,
-                primary_answer_count: model.primary_answer_count,
-                history_dates: model.history,
+            data: std::sync::Arc::new(crate::solver::SolverData::new(
+                model.guesses,
+                model.answers,
+                model.primary_answer_count,
+                model.history,
                 pattern_table,
                 guess_index,
-            }),
+            )),
             artifact_dir: paths.derived_predictive.clone(),
             session_opener_cache: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
             session_reply_cache: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -1774,18 +1871,18 @@ mod tests {
             config: PriorConfig::default(),
             mode: WeightMode::Uniform,
             variant: ModelVariant::SeedPlusHistory,
-            data: std::sync::Arc::new(crate::solver::SolverData {
-                guesses: guesses.clone(),
+            data: std::sync::Arc::new(crate::solver::SolverData::new(
+                guesses.clone(),
                 answers,
-                primary_answer_count: answer_count,
-                history_dates: Vec::new(),
+                answer_count,
+                Vec::new(),
                 pattern_table,
-                guess_index: guesses
+                guesses
                     .iter()
                     .enumerate()
                     .map(|(index, guess)| (guess.clone(), index))
                     .collect::<HashMap<_, _>>(),
-            }),
+            )),
             artifact_dir: pattern_root.join("predictive"),
             session_opener_cache: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
             session_reply_cache: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -2567,18 +2664,18 @@ mod tests {
             config,
             mode: WeightMode::Weighted,
             variant: ModelVariant::SeedPlusHistory,
-            data: std::sync::Arc::new(crate::solver::SolverData {
-                guesses: guesses.clone(),
+            data: std::sync::Arc::new(crate::solver::SolverData::new(
+                guesses.clone(),
                 answers,
-                primary_answer_count: guesses.len(),
-                history_dates: Vec::new(),
+                guesses.len(),
+                Vec::new(),
                 pattern_table,
-                guess_index: guesses
+                guesses
                     .iter()
                     .enumerate()
                     .map(|(index, guess)| (guess.clone(), index))
                     .collect::<HashMap<_, _>>(),
-            }),
+            )),
             artifact_dir: pattern_root.join("predictive"),
             session_opener_cache: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
             session_reply_cache: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -2990,11 +3087,11 @@ mod tests {
             config,
             mode: WeightMode::Weighted,
             variant: ModelVariant::SeedPlusHistory,
-            data: std::sync::Arc::new(crate::solver::SolverData {
-                guesses: guesses.clone(),
+            data: std::sync::Arc::new(crate::solver::SolverData::new(
+                guesses.clone(),
                 answers,
-                primary_answer_count: guesses.len(),
-                history_dates: vec![NytDailyEntry {
+                guesses.len(),
+                vec![NytDailyEntry {
                     id: Some(1),
                     solution: "cigar".to_string(),
                     print_date: as_of,
@@ -3002,12 +3099,12 @@ mod tests {
                     editor: None,
                 }],
                 pattern_table,
-                guess_index: guesses
+                guesses
                     .iter()
                     .enumerate()
                     .map(|(index, guess)| (guess.clone(), index))
                     .collect::<HashMap<_, _>>(),
-            }),
+            )),
             artifact_dir: pattern_root.join("predictive"),
             session_opener_cache: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
             session_reply_cache: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -3070,11 +3167,11 @@ mod tests {
             },
             mode: WeightMode::Weighted,
             variant: ModelVariant::SeedPlusHistory,
-            data: std::sync::Arc::new(crate::solver::SolverData {
-                guesses: guesses.clone(),
+            data: std::sync::Arc::new(crate::solver::SolverData::new(
+                guesses.clone(),
                 answers,
-                primary_answer_count: guesses.len(),
-                history_dates: vec![NytDailyEntry {
+                guesses.len(),
+                vec![NytDailyEntry {
                     id: Some(1),
                     solution: "rebut".to_string(),
                     print_date: as_of,
@@ -3082,12 +3179,12 @@ mod tests {
                     editor: None,
                 }],
                 pattern_table,
-                guess_index: guesses
+                guesses
                     .iter()
                     .enumerate()
                     .map(|(index, guess)| (guess.clone(), index))
                     .collect::<HashMap<_, _>>(),
-            }),
+            )),
             artifact_dir: pattern_root.join("predictive"),
             session_opener_cache: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
             session_reply_cache: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -3144,11 +3241,11 @@ mod tests {
             },
             mode: WeightMode::Weighted,
             variant: ModelVariant::SeedPlusHistory,
-            data: std::sync::Arc::new(crate::solver::SolverData {
-                guesses: guesses.clone(),
+            data: std::sync::Arc::new(crate::solver::SolverData::new(
+                guesses.clone(),
                 answers,
-                primary_answer_count: guesses.len(),
-                history_dates: vec![NytDailyEntry {
+                guesses.len(),
+                vec![NytDailyEntry {
                     id: Some(1),
                     solution: "humph".to_string(),
                     print_date: as_of,
@@ -3156,12 +3253,12 @@ mod tests {
                     editor: None,
                 }],
                 pattern_table,
-                guess_index: guesses
+                guesses
                     .iter()
                     .enumerate()
                     .map(|(index, guess)| (guess.clone(), index))
                     .collect::<HashMap<_, _>>(),
-            }),
+            )),
             artifact_dir: pattern_root.join("predictive"),
             session_opener_cache: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
             session_reply_cache: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -5856,18 +5953,18 @@ mod tests {
             config: PriorConfig::default(),
             mode: WeightMode::Uniform,
             variant: ModelVariant::SeedPlusHistory,
-            data: std::sync::Arc::new(crate::solver::SolverData {
-                guesses: guesses.clone(),
+            data: std::sync::Arc::new(crate::solver::SolverData::new(
+                guesses.clone(),
                 answers,
-                primary_answer_count: guesses.len(),
-                history_dates: Vec::new(),
+                guesses.len(),
+                Vec::new(),
                 pattern_table,
-                guess_index: guesses
+                guesses
                     .iter()
                     .enumerate()
                     .map(|(index, guess)| (guess.clone(), index))
                     .collect::<HashMap<_, _>>(),
-            }),
+            )),
             artifact_dir: pattern_root.join("predictive"),
             session_opener_cache: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
             session_reply_cache: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),

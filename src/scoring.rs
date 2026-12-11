@@ -57,20 +57,8 @@ pub fn format_feedback_letters(pattern: u8) -> String {
         .collect()
 }
 
-pub fn score_guess(guess: &str, answer: &str) -> u8 {
-    let guess = guess.as_bytes();
-    let answer = answer.as_bytes();
-
-    debug_assert_eq!(
-        guess.len(),
-        WORD_LENGTH,
-        "guess must contain exactly {WORD_LENGTH} bytes"
-    );
-    debug_assert_eq!(
-        answer.len(),
-        WORD_LENGTH,
-        "answer must contain exactly {WORD_LENGTH} bytes"
-    );
+#[inline]
+pub fn score_guess_bytes(guess: &[u8; WORD_LENGTH], answer: &[u8; WORD_LENGTH]) -> u8 {
     debug_assert!(
         guess.iter().all(|byte| byte.is_ascii_lowercase()),
         "guess must contain only lowercase ASCII bytes"
@@ -102,7 +90,28 @@ pub fn score_guess(guess: &str, answer: &str) -> u8 {
         }
     }
 
-    encode_feedback(feedback)
+    feedback[0] + feedback[1] * 3 + feedback[2] * 9 + feedback[3] * 27 + feedback[4] * 81
+}
+
+pub fn score_guess(guess: &str, answer: &str) -> u8 {
+    let guess = guess.as_bytes();
+    let answer = answer.as_bytes();
+
+    debug_assert_eq!(
+        guess.len(),
+        WORD_LENGTH,
+        "guess must contain exactly {WORD_LENGTH} bytes"
+    );
+    debug_assert_eq!(
+        answer.len(),
+        WORD_LENGTH,
+        "answer must contain exactly {WORD_LENGTH} bytes"
+    );
+
+    score_guess_bytes(
+        guess.try_into().expect("guess must be 5 bytes"),
+        answer.try_into().expect("answer must be 5 bytes"),
+    )
 }
 
 #[cfg(test)]

@@ -33,10 +33,10 @@ impl Solver {
         let total_weight = subset.iter().map(|index| weights[*index]).sum::<f64>();
         let mut posterior_answer_probability = vec![0.0; self.guesses.len()];
         if total_weight > 0.0 {
-            for answer_index in subset {
-                if let Some(guess_index) = self.guess_index.get(&self.answers[*answer_index].word) {
-                    posterior_answer_probability[*guess_index] =
-                        weights[*answer_index] / total_weight;
+            for &answer_index in subset {
+                if let Some(guess_index) = self.answer_to_guess[answer_index] {
+                    posterior_answer_probability[guess_index] =
+                        weights[answer_index] / total_weight;
                 }
             }
         }
@@ -286,10 +286,7 @@ impl Solver {
             .surviving
             .iter()
             .copied()
-            .filter(|answer_index| {
-                self.guess_index
-                    .contains_key(&self.answers[*answer_index].word)
-            })
+            .filter(|&answer_index| self.answer_to_guess[answer_index].is_some())
             .collect::<Vec<_>>();
         let mut scores = vec![0.0; self.guesses.len()];
         let mut best_by_feedback = [0.0_f64; PATTERN_SPACE];
@@ -298,10 +295,10 @@ impl Solver {
                 check_predictive_search_cancelled(cancelled)?;
             }
             best_by_feedback.fill(0.0);
-            for answer_index in &guessable_answers {
-                let pattern = self.answer_pattern(guess_index, *answer_index) as usize;
+            for &answer_index in &guessable_answers {
+                let pattern = self.answer_pattern(guess_index, answer_index) as usize;
                 best_by_feedback[pattern] =
-                    best_by_feedback[pattern].max(state.weights[*answer_index]);
+                    best_by_feedback[pattern].max(state.weights[answer_index]);
             }
             *score = best_by_feedback.iter().sum::<f64>() / state.total_weight;
         }
@@ -366,6 +363,7 @@ pub(super) fn compare_guess_metrics_with_coverage(
         .then_with(|| compare_guess_metrics_for_state(left, right, guesses, split_first))
 }
 
+#[cfg(test)]
 pub(super) fn compare_suggestions_with_coverage(
     left: &Suggestion,
     right: &Suggestion,
@@ -445,6 +443,7 @@ pub(super) fn hamming_distance(left: &str, right: &str) -> usize {
         .count()
 }
 
+#[cfg(test)]
 pub(super) fn promote_cached_suggestion(suggestions: &mut [Suggestion], cached_word: &str) -> bool {
     if let Some(position) = suggestions
         .iter()
@@ -510,10 +509,144 @@ pub(super) fn known_absent_letter_mask(observations: &[(String, u8)]) -> u32 {
     gray_mask & !present_mask
 }
 
+#[inline]
+pub(super) fn count_masked_letters_bytes(word: &[u8; 5], mask: u32) -> usize {
+    word.iter()
+        .filter(|&&byte| (mask & (1u32 << ((byte - b'a') as u32))) != 0)
+        .count()
+}
+
 pub(super) fn count_masked_letters(word: &str, mask: u32) -> usize {
     word.bytes()
         .filter(|byte| (mask & (1u32 << ((byte - b'a') as u32))) != 0)
         .count()
+}
+
+pub(super) fn partial_sort_prefix<T, F>(slice: &mut [T], prefix_len: usize, mut cmp: F)
+where
+    F: FnMut(&T, &T) -> std::cmp::Ordering,
+{
+    if prefix_len == 0 || slice.len() <= 1 {
+        return;
+    }
+    if prefix_len < slice.len() {
+        slice.select_nth_unstable_by(prefix_len - 1, &mut cmp);
+        slice[..prefix_len].sort_by(cmp);
+    } else {
+        slice.sort_by(cmp);
+    }
+}
+
+pub(super) fn compare_metric_as_suggestion(
+    left: &GuessMetrics,
+    right: &GuessMetrics,
+    guesses: &[String],
+    split_first: bool,
+) -> std::cmp::Ordering {
+    if split_first {
+        let score_cmp = right.large_state_score.total_cmp(&left.large_state_score);
+        if score_cmp != std::cmp::Ordering::Equal {
+            return score_cmp;
+        }
+        left.known_absent_letter_hits
+            .cmp(&right.known_absent_letter_hits)
+            .then_with(|| {
+                left.largest_non_green_bucket_mass
+                    .total_cmp(&right.largest_non_green_bucket_mass)
+            })
+            .then_with(|| {
+                left.worst_non_green_bucket_size
+                    .cmp(&right.worst_non_green_bucket_size)
+            })
+            .then_with(|| {
+                left.large_non_green_bucket_count
+                    .cmp(&right.large_non_green_bucket_count)
+            })
+            .then_with(|| {
+                left.dangerous_mass_bucket_count
+                    .cmp(&right.dangerous_mass_bucket_count)
+            })
+            .then_with(|| {
+                left.non_green_mass_in_large_buckets
+                    .total_cmp(&right.non_green_mass_in_large_buckets)
+            })
+            .then_with(|| left.expected_remaining.total_cmp(&right.expected_remaining))
+            .then_with(|| left.proxy_cost.total_cmp(&right.proxy_cost))
+            .then_with(|| compare_force_in_two(left.force_in_two, right.force_in_two))
+            .then_with(|| right.solve_probability.total_cmp(&left.solve_probability))
+            .then_with(|| guesses[left.guess_index].cmp(&guesses[right.guess_index]))
+    } else {
+        let proxy_cmp = left.proxy_cost.total_cmp(&right.proxy_cost);
+        if proxy_cmp != std::cmp::Ordering::Equal {
+            return proxy_cmp;
+        }
+        compare_force_in_two(left.force_in_two, right.force_in_two)
+            .then_with(|| right.solve_probability.total_cmp(&left.solve_probability))
+            .then_with(|| right.entropy.total_cmp(&left.entropy))
+            .then_with(|| left.expected_remaining.total_cmp(&right.expected_remaining))
+            .then_with(|| {
+                left.worst_non_green_bucket_size
+                    .cmp(&right.worst_non_green_bucket_size)
+            })
+            .then_with(|| {
+                left.largest_non_green_bucket_mass
+                    .total_cmp(&right.largest_non_green_bucket_mass)
+            })
+            .then_with(|| {
+                left.large_non_green_bucket_count
+                    .cmp(&right.large_non_green_bucket_count)
+            })
+            .then_with(|| {
+                left.dangerous_mass_bucket_count
+                    .cmp(&right.dangerous_mass_bucket_count)
+            })
+            .then_with(|| {
+                left.non_green_mass_in_large_buckets
+                    .total_cmp(&right.non_green_mass_in_large_buckets)
+            })
+            .then_with(|| {
+                right
+                    .posterior_answer_probability
+                    .total_cmp(&left.posterior_answer_probability)
+            })
+            .then_with(|| guesses[left.guess_index].cmp(&guesses[right.guess_index]))
+    }
+}
+
+pub(super) fn compare_metric_with_coverage_only(
+    left: &GuessMetrics,
+    right: &GuessMetrics,
+    coverage: &FxHashMap<usize, ThreeSolveCoverage>,
+) -> std::cmp::Ordering {
+    let left_coverage = coverage.get(&left.guess_index).copied().unwrap_or_default();
+    let right_coverage = coverage
+        .get(&right.guess_index)
+        .copied()
+        .unwrap_or_default();
+    compare_three_solve_coverage(left_coverage, right_coverage)
+}
+
+pub(super) fn compare_metric_optional_cost(
+    left: &GuessMetrics,
+    right: &GuessMetrics,
+    left_cost: Option<f64>,
+    right_cost: Option<f64>,
+    guesses: &[String],
+    split_first: bool,
+) -> std::cmp::Ordering {
+    match (left_cost, right_cost) {
+        (Some(left_cost), Some(right_cost)) => {
+            let cost_cmp = left_cost.total_cmp(&right_cost);
+            if cost_cmp != std::cmp::Ordering::Equal {
+                return cost_cmp;
+            }
+            compare_force_in_two(left.force_in_two, right.force_in_two)
+                .then_with(|| compare_metric_as_suggestion(left, right, guesses, split_first))
+        }
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => compare_metric_as_suggestion(left, right, guesses, split_first),
+    }
 }
 
 pub(super) fn normalized_concentration_penalty(
@@ -721,6 +854,7 @@ pub(super) fn compare_suggestions_for_state(
     }
 }
 
+#[cfg(test)]
 pub(super) fn compare_lookahead(
     left: &Suggestion,
     right: &Suggestion,
@@ -741,6 +875,7 @@ pub(super) fn compare_lookahead(
     }
 }
 
+#[cfg(test)]
 pub(super) fn compare_exact(
     left: &Suggestion,
     right: &Suggestion,
@@ -761,6 +896,7 @@ pub(super) fn compare_exact(
     }
 }
 
+#[cfg(test)]
 pub(super) fn compare_exact_costs(
     left: &Suggestion,
     right: &Suggestion,
@@ -783,6 +919,7 @@ pub(super) fn compare_exact_costs(
     }
 }
 
+#[cfg(test)]
 pub(super) fn compare_final_turn(left: &Suggestion, right: &Suggestion) -> std::cmp::Ordering {
     right
         .solve_probability
@@ -792,18 +929,6 @@ pub(super) fn compare_final_turn(left: &Suggestion, right: &Suggestion) -> std::
                 .posterior_answer_probability
                 .total_cmp(&left.posterior_answer_probability)
         })
-        .then_with(|| left.word.cmp(&right.word))
-}
-
-pub(super) fn compare_two_turn(
-    left: &Suggestion,
-    right: &Suggestion,
-    left_success: f64,
-    right_success: f64,
-) -> std::cmp::Ordering {
-    compare_force_in_two(left.force_in_two, right.force_in_two)
-        .then_with(|| right_success.total_cmp(&left_success))
-        .then_with(|| right.solve_probability.total_cmp(&left.solve_probability))
         .then_with(|| left.word.cmp(&right.word))
 }
 
