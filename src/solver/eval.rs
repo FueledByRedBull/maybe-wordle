@@ -8213,18 +8213,18 @@ mod tests {
             config: PriorConfig::default(),
             mode: WeightMode::Uniform,
             variant: ModelVariant::SeedPlusHistory,
-            data: std::sync::Arc::new(crate::solver::SolverData {
-                guesses: guesses.clone(),
+            data: std::sync::Arc::new(crate::solver::SolverData::new(
+                guesses.clone(),
                 answers,
-                primary_answer_count: answer_words.len(),
-                history_dates: Vec::new(),
+                answer_words.len(),
+                Vec::new(),
                 pattern_table,
-                guess_index: guesses
+                guesses
                     .iter()
                     .enumerate()
                     .map(|(index, word)| (word.clone(), index))
                     .collect::<HashMap<_, _>>(),
-            }),
+            )),
             artifact_dir: root.join("predictive"),
             session_opener_cache: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
             session_reply_cache: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),

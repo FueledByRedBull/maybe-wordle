@@ -199,26 +199,32 @@ impl Solver {
             timing.base_metrics = started.elapsed();
         }
         check_predictive_search_cancelled(cancelled)?;
-        if state.surviving.iter().any(|answer_index| {
-            !self
-                .guess_index
-                .contains_key(&self.answers[*answer_index].word)
-        }) {
+        if state
+            .surviving
+            .iter()
+            .any(|&answer_index| self.answer_to_guess[answer_index].is_none())
+        {
             for metric in &mut metrics {
                 metric.force_in_two = false;
             }
         }
         if known_absent_mask != 0 {
             for metric in &mut metrics {
-                metric.known_absent_letter_hits =
-                    count_masked_letters(&self.guesses[metric.guess_index], known_absent_mask);
+                metric.known_absent_letter_hits = count_masked_letters_bytes(
+                    &self.guess_bytes[metric.guess_index],
+                    known_absent_mask,
+                );
                 metric.large_state_score = proxy_row_score_from_weights(
                     &self.config.proxy_weights,
                     ProxyRowStats::from_metric(metric),
                 );
             }
         }
-        metrics.sort_by(|left, right| {
+        let pre_retain_prefix = self
+            .config
+            .second_guess_coverage_pool
+            .max(self.config.danger_candidate_window);
+        partial_sort_prefix(&mut metrics, pre_retain_prefix, |left, right| {
             compare_guess_metrics_for_state(left, right, &self.guesses, split_first)
         });
         let three_solve_coverage = if use_second_guess_coverage {
@@ -238,7 +244,72 @@ impl Solver {
             None
         };
         if let Some(coverage) = three_solve_coverage.as_ref() {
-            metrics.sort_by(|left, right| {
+            partial_sort_prefix(
+                &mut metrics,
+                self.config.danger_candidate_window,
+                |left, right| {
+                    compare_guess_metrics_with_coverage(
+                        left,
+                        right,
+                        &self.guesses,
+                        split_first,
+                        coverage,
+                    )
+                },
+            );
+        }
+        let assessment = self.assess_state_danger(state, &metrics);
+        let search_mode = forced_search_mode.unwrap_or_else(|| {
+            predictive_search_mode(&self.config, state.surviving.len(), assessment)
+        });
+        metrics.retain(|metric| metric.worst_non_green_bucket_size < state.surviving.len());
+        if metrics.is_empty() {
+            bail!(
+                "no predictive guess makes progress on a state with {} survivors",
+                state.surviving.len()
+            );
+        }
+        let lookahead_pool_base = self.lookahead_candidate_pool_for_state(state.surviving.len());
+        let max_expand_mult = self
+            .config
+            .pool_tight_expansion_multiplier
+            .max(self.config.pool_medium_expansion_multiplier)
+            .max(1.0);
+        let max_lookahead_pool = scaled_pool_size(lookahead_pool_base.max(1), max_expand_mult)
+            .saturating_add(self.config.danger_reply_pool_bonus)
+            .saturating_add(self.config.danger_reply_pool_bonus);
+        let max_exact_pool =
+            scaled_pool_size(self.config.exact_candidate_pool.max(1), max_expand_mult)
+                .saturating_add(self.config.danger_reply_pool_bonus)
+                .max(self.config.danger_exact_root_pool.max(1));
+        let stride = self.config.pool_diversity_stride.max(1);
+        let primary_prefix_needed = match search_mode {
+            PredictiveSearchMode::ProxyOnly => top
+                .max(lookahead_pool_base)
+                .max(self.config.exact_candidate_pool),
+            PredictiveSearchMode::Lookahead => {
+                let force_scan = self
+                    .force_in_two_scan_for_state(state.surviving.len())
+                    .max(1)
+                    .saturating_add(self.config.danger_reply_pool_bonus);
+                let diversity_take = max_lookahead_pool.div_ceil(stride);
+                let diversity_end = stride.saturating_mul(diversity_take);
+                top.max(max_lookahead_pool)
+                    .max(force_scan)
+                    .max(diversity_end)
+                    .max(self.config.exact_candidate_pool)
+            }
+            PredictiveSearchMode::Exact(ExactSuggestionMode::Exhaustive) => top
+                .max(lookahead_pool_base)
+                .max(self.config.exact_candidate_pool),
+            PredictiveSearchMode::Exact(ExactSuggestionMode::Pooled)
+            | PredictiveSearchMode::EscalatedExact => top
+                .max(lookahead_pool_base)
+                .max(max_exact_pool)
+                .max(self.config.lookahead_root_force_in_two_scan),
+        };
+        if let Some(coverage) = three_solve_coverage.as_ref() {
+            partial_sort_prefix(&mut metrics, primary_prefix_needed, |left, right| {
                 compare_guess_metrics_with_coverage(
                     left,
                     right,
@@ -247,34 +318,21 @@ impl Solver {
                     coverage,
                 )
             });
+        } else {
+            partial_sort_prefix(&mut metrics, primary_prefix_needed, |left, right| {
+                compare_guess_metrics_for_state(left, right, &self.guesses, split_first)
+            });
         }
-        let assessment = self.assess_state_danger(state, &metrics);
-        let search_mode = forced_search_mode.unwrap_or_else(|| {
-            predictive_search_mode(&self.config, state.surviving.len(), assessment)
-        });
-        let mut suggestions = metrics
-            .into_iter()
-            .map(|metric| self.suggestion_from_metric(metric))
-            .collect::<Vec<_>>();
-        suggestions
-            .retain(|suggestion| suggestion.worst_non_green_bucket_size < state.surviving.len());
-        if suggestions.is_empty() {
-            bail!(
-                "no predictive guess makes progress on a state with {} survivors",
-                state.surviving.len()
-            );
-        }
-        let lookahead_pool_base = self.lookahead_candidate_pool_for_state(state.surviving.len());
-        let lookahead_pool = self.expanded_pool_size(
-            &suggestions,
+        let lookahead_pool = self.expanded_pool_size_for_metrics(
+            &metrics,
             lookahead_pool_base,
             split_first,
             matches!(search_mode, PredictiveSearchMode::Lookahead)
                 && state.surviving.len() > self.config.large_state_split_threshold,
             assessment,
         );
-        let exact_pool = self.expanded_pool_size(
-            &suggestions,
+        let exact_pool = self.expanded_pool_size_for_metrics(
+            &metrics,
             self.config.exact_candidate_pool,
             split_first,
             matches!(search_mode, PredictiveSearchMode::EscalatedExact)
@@ -284,15 +342,17 @@ impl Solver {
         let mut root_candidate_count = 0usize;
         let mut roots_evaluated = self.guesses.len();
         let mut exact_actions = false;
+        let mut final_lookahead_costs: Option<Vec<Option<f64>>> = None;
+        let mut final_exact_costs: Option<Vec<Option<f64>>> = None;
 
         if let PredictiveSearchMode::Lookahead = search_mode {
             check_predictive_search_cancelled(cancelled)?;
-            let root_candidates = self.collect_lookahead_candidates(
-                &suggestions,
+            let root_candidates = self.collect_lookahead_candidates_from_metrics(
+                &metrics,
                 state.surviving.len(),
                 assessment.dangerous_lookahead,
                 lookahead_pool,
-            )?;
+            );
             check_predictive_search_cancelled(cancelled)?;
             root_candidate_count = root_candidates.len();
             let root_started = search_timing.as_ref().map(|_| Instant::now());
@@ -326,30 +386,33 @@ impl Solver {
                 timing.lookahead_root = started.elapsed();
             }
 
-            for suggestion in &mut suggestions {
-                suggestion.lookahead_cost = self
-                    .guess_index
-                    .get(&suggestion.word)
-                    .and_then(|guess_index| lookahead_costs[*guess_index]);
-                if suggestion.lookahead_cost.is_some() {
-                    suggestion.value_kind = SuggestionValueKind::Lookahead;
-                }
-            }
             roots_evaluated = root_candidate_count;
-            suggestions.sort_by(|left, right| {
+            partial_sort_prefix(&mut metrics, top, |left, right| {
+                let left_cost = lookahead_costs[left.guess_index];
+                let right_cost = lookahead_costs[right.guess_index];
                 if let Some(coverage) = three_solve_coverage.as_ref() {
-                    compare_suggestions_with_coverage(
+                    compare_metric_with_coverage_only(left, right, coverage).then_with(|| {
+                        compare_metric_optional_cost(
+                            left,
+                            right,
+                            left_cost,
+                            right_cost,
+                            &self.guesses,
+                            split_first,
+                        )
+                    })
+                } else {
+                    compare_metric_optional_cost(
                         left,
                         right,
+                        left_cost,
+                        right_cost,
+                        &self.guesses,
                         split_first,
-                        &self.guess_index,
-                        coverage,
                     )
-                    .then_with(|| compare_lookahead(left, right, split_first))
-                } else {
-                    compare_lookahead(left, right, split_first)
                 }
             });
+            final_lookahead_costs = Some(lookahead_costs);
         }
 
         if let PredictiveSearchMode::Exact(exact_mode) = search_mode {
@@ -357,7 +420,7 @@ impl Solver {
             let exact_candidates = match exact_mode {
                 ExactSuggestionMode::Exhaustive => (0..self.guesses.len()).collect::<Vec<_>>(),
                 ExactSuggestionMode::Pooled => {
-                    self.collect_exact_candidates(state, &suggestions, exact_pool)?
+                    self.collect_exact_candidates_from_metrics(state, &metrics, exact_pool)
                 }
             };
             check_predictive_search_cancelled(cancelled)?;
@@ -370,7 +433,7 @@ impl Solver {
             let bound_ranked_prefix = three_solve_coverage.is_none()
                 && top > 0
                 && top < exact_candidates.len()
-                && top < suggestions.len();
+                && top < metrics.len();
             let mut ordered_candidates = exact_candidates
                 .into_iter()
                 .map(|guess_index| (guess_index, 0.0))
@@ -431,85 +494,41 @@ impl Solver {
 
             roots_evaluated = exact_costs.iter().filter(|cost| cost.is_some()).count();
             exact_actions = !exact_scratch.used_candidate_pool;
-            match exact_mode {
-                ExactSuggestionMode::Exhaustive => {
-                    for suggestion in &mut suggestions {
-                        suggestion.exact_cost = self
-                            .guess_index
-                            .get(&suggestion.word)
-                            .and_then(|guess_index| exact_costs[*guess_index]);
-                        if suggestion.exact_cost.is_some() {
-                            suggestion.value_kind = if exact_actions {
-                                SuggestionValueKind::ExactAction
-                            } else {
-                                SuggestionValueKind::ContinuationEstimate
-                            };
-                        }
-                    }
-                    suggestions.sort_by(|left, right| {
-                        if let Some(coverage) = three_solve_coverage.as_ref() {
-                            compare_suggestions_with_coverage(
-                                left,
-                                right,
-                                split_first,
-                                &self.guess_index,
-                                coverage,
-                            )
-                            .then_with(|| compare_exact(left, right, split_first))
-                        } else {
-                            compare_exact(left, right, split_first)
-                        }
-                    });
+            partial_sort_prefix(&mut metrics, top, |left, right| {
+                let left_cost = exact_costs[left.guess_index];
+                let right_cost = exact_costs[right.guess_index];
+                if let Some(coverage) = three_solve_coverage.as_ref() {
+                    compare_metric_with_coverage_only(left, right, coverage).then_with(|| {
+                        compare_metric_optional_cost(
+                            left,
+                            right,
+                            left_cost,
+                            right_cost,
+                            &self.guesses,
+                            split_first,
+                        )
+                    })
+                } else {
+                    compare_metric_optional_cost(
+                        left,
+                        right,
+                        left_cost,
+                        right_cost,
+                        &self.guesses,
+                        split_first,
+                    )
                 }
-                ExactSuggestionMode::Pooled => {
-                    for suggestion in &mut suggestions {
-                        suggestion.exact_cost = self
-                            .guess_index
-                            .get(&suggestion.word)
-                            .and_then(|guess_index| exact_costs[*guess_index]);
-                        if suggestion.exact_cost.is_some() {
-                            suggestion.value_kind = if exact_actions {
-                                SuggestionValueKind::ExactAction
-                            } else {
-                                SuggestionValueKind::ContinuationEstimate
-                            };
-                        }
-                    }
-                    suggestions.sort_by(|left, right| {
-                        let left_cost = self
-                            .guess_index
-                            .get(&left.word)
-                            .and_then(|guess_index| exact_costs[*guess_index]);
-                        let right_cost = self
-                            .guess_index
-                            .get(&right.word)
-                            .and_then(|guess_index| exact_costs[*guess_index]);
-                        if let Some(coverage) = three_solve_coverage.as_ref() {
-                            compare_suggestions_with_coverage(
-                                left,
-                                right,
-                                split_first,
-                                &self.guess_index,
-                                coverage,
-                            )
-                            .then_with(|| {
-                                compare_exact_costs(left, right, left_cost, right_cost, split_first)
-                            })
-                        } else {
-                            compare_exact_costs(left, right, left_cost, right_cost, split_first)
-                        }
-                    });
-                }
-            }
+            });
+            final_exact_costs = Some(exact_costs);
         }
 
         if let PredictiveSearchMode::EscalatedExact = search_mode {
             check_predictive_search_cancelled(cancelled)?;
-            let exact_candidates = self.collect_exact_candidates(
+            let exact_candidates = self.collect_exact_candidates_from_metrics(
                 state,
-                &suggestions,
+                &metrics,
                 self.config.danger_exact_root_pool.max(1).max(exact_pool),
-            )?;
+            );
             check_predictive_search_cancelled(cancelled)?;
             root_candidate_count = exact_candidates.len();
             let mut memo = PredictiveMemoMap::default();
@@ -519,7 +538,7 @@ impl Solver {
             let bound_ranked_prefix = three_solve_coverage.is_none()
                 && top > 0
                 && top < exact_candidates.len()
-                && top < suggestions.len();
+                && top < metrics.len();
             let mut ordered_candidates = exact_candidates
                 .into_iter()
                 .map(|guess_index| (guess_index, 0.0))
@@ -580,50 +599,40 @@ impl Solver {
 
             roots_evaluated = exact_costs.iter().filter(|cost| cost.is_some()).count();
             exact_actions = !exact_scratch.used_candidate_pool;
-            for suggestion in &mut suggestions {
-                suggestion.exact_cost = self
-                    .guess_index
-                    .get(&suggestion.word)
-                    .and_then(|guess_index| exact_costs[*guess_index]);
-                if suggestion.exact_cost.is_some() {
-                    suggestion.value_kind = if exact_actions {
-                        SuggestionValueKind::ExactAction
-                    } else {
-                        SuggestionValueKind::ContinuationEstimate
-                    };
-                }
-            }
-            suggestions.sort_by(|left, right| {
-                let left_cost = self
-                    .guess_index
-                    .get(&left.word)
-                    .and_then(|guess_index| exact_costs[*guess_index]);
-                let right_cost = self
-                    .guess_index
-                    .get(&right.word)
-                    .and_then(|guess_index| exact_costs[*guess_index]);
+            partial_sort_prefix(&mut metrics, top, |left, right| {
+                let left_cost = exact_costs[left.guess_index];
+                let right_cost = exact_costs[right.guess_index];
                 if let Some(coverage) = three_solve_coverage.as_ref() {
-                    compare_suggestions_with_coverage(
-                        left,
-                        right,
-                        split_first,
-                        &self.guess_index,
-                        coverage,
-                    )
-                    .then_with(|| {
-                        compare_exact_costs(left, right, left_cost, right_cost, split_first)
+                    compare_metric_with_coverage_only(left, right, coverage).then_with(|| {
+                        compare_metric_optional_cost(
+                            left,
+                            right,
+                            left_cost,
+                            right_cost,
+                            &self.guesses,
+                            split_first,
+                        )
                     })
                 } else {
-                    compare_exact_costs(left, right, left_cost, right_cost, split_first)
+                    compare_metric_optional_cost(
+                        left,
+                        right,
+                        left_cost,
+                        right_cost,
+                        &self.guesses,
+                        split_first,
+                    )
                 }
             });
+            final_exact_costs = Some(exact_costs);
         }
 
         let mut promoted_word = None;
         let mut promotion_source = None;
         let mut promoted_artifact_date = None;
         check_predictive_search_cancelled(cancelled)?;
-        if top > 0
+        let take_count = top.min(metrics.len());
+        if take_count > 0
             && book_usage != PredictiveBookUsage::None
             && let Some(context) = context
             && let Some(choice) = self.cached_predictive_choice(
@@ -632,15 +641,47 @@ impl Solver {
                 book_usage == PredictiveBookUsage::Full,
                 cancelled,
             )?
-            && promote_cached_suggestion(&mut suggestions, &choice.word)
+            && let Some(&choice_index) = self.guess_index.get(&choice.word)
+            && let Some(position) = metrics
+                .iter()
+                .position(|metric| metric.guess_index == choice_index)
         {
+            if position < take_count {
+                metrics[..=position].rotate_right(1);
+            } else {
+                metrics.swap(position, take_count - 1);
+                metrics[..take_count].rotate_right(1);
+            }
             promoted_word = Some(choice.word);
             promotion_source = Some(choice.source);
             promoted_artifact_date = choice.artifact_date;
         }
 
         check_predictive_search_cancelled(cancelled)?;
-        suggestions.truncate(top);
+        let suggestions = metrics
+            .into_iter()
+            .take(take_count)
+            .map(|metric| {
+                let guess_index = metric.guess_index;
+                let mut row = self.suggestion_from_metric(metric);
+                if let Some(costs) = final_lookahead_costs.as_ref() {
+                    row.lookahead_cost = costs[guess_index];
+                    if row.lookahead_cost.is_some() {
+                        row.value_kind = SuggestionValueKind::Lookahead;
+                    }
+                } else if let Some(costs) = final_exact_costs.as_ref() {
+                    row.exact_cost = costs[guess_index];
+                    if row.exact_cost.is_some() {
+                        row.value_kind = if exact_actions {
+                            SuggestionValueKind::ExactAction
+                        } else {
+                            SuggestionValueKind::ContinuationEstimate
+                        };
+                    }
+                }
+                row
+            })
+            .collect::<Vec<_>>();
         let execution = SearchExecution {
             route: regime_from_search_mode(search_mode),
             objective: if three_solve_coverage.is_some() {
@@ -683,7 +724,7 @@ impl Solver {
                 && state
                     .surviving
                     .iter()
-                    .all(|index| self.guess_index.contains_key(&self.answers[*index].word)),
+                    .all(|&index| self.answer_to_guess[index].is_some()),
             stop_reason: None,
         };
         let batch = SuggestionBatch {
@@ -759,56 +800,69 @@ impl Solver {
         if state
             .surviving
             .iter()
-            .any(|answer| !self.guess_index.contains_key(&self.answers[*answer].word))
+            .any(|&answer| self.answer_to_guess[answer].is_none())
         {
             bail!("terminal search requires every surviving answer to be a legal guess");
         }
         let absent_mask = known_absent_letter_mask(context.observations);
-        let metrics = self.score_guess_metrics_for_subset_controlled(
+        let hard_constraints = context
+            .hard_mode
+            .then(|| build_hard_mode_constraints(context.observations));
+        let mut metrics = self.score_guess_metrics_for_subset_controlled(
             &state.surviving,
             &state.weights,
             cancelled,
         )?;
-        let mut suggestions = metrics
+        if let Some(rules) = hard_constraints.as_ref() {
+            metrics.retain(|metric| rules.allows(&self.guesses[metric.guess_index]));
+        }
+        if should_use_final_turn_objective(context.observations.len()) {
+            partial_sort_prefix(&mut metrics, top, |left, right| {
+                right
+                    .solve_probability
+                    .total_cmp(&left.solve_probability)
+                    .then_with(|| {
+                        right
+                            .posterior_answer_probability
+                            .total_cmp(&left.posterior_answer_probability)
+                    })
+                    .then_with(|| {
+                        self.guesses[left.guess_index].cmp(&self.guesses[right.guess_index])
+                    })
+            });
+        } else {
+            let success = self.terminal_two_turn_success(state, context, cancelled)?;
+            for metric in &mut metrics {
+                metric.force_in_two = success[metric.guess_index].1;
+            }
+            partial_sort_prefix(&mut metrics, top, |left, right| {
+                compare_force_in_two(left.force_in_two, right.force_in_two)
+                    .then_with(|| {
+                        success[right.guess_index]
+                            .0
+                            .total_cmp(&success[left.guess_index].0)
+                    })
+                    .then_with(|| right.solve_probability.total_cmp(&left.solve_probability))
+                    .then_with(|| {
+                        self.guesses[left.guess_index].cmp(&self.guesses[right.guess_index])
+                    })
+            });
+        }
+        check_predictive_search_cancelled(cancelled)?;
+        batch.root_candidate_count = metrics.len();
+        batch.execution.roots_considered = metrics.len();
+        batch.execution.roots_evaluated = metrics.len();
+        let suggestions = metrics
             .into_iter()
-            .filter(|metric| {
-                !context.hard_mode
-                    || self
-                        .hard_mode_violation(
-                            context.observations,
-                            &self.guesses[metric.guess_index],
-                        )
-                        .is_none()
-            })
+            .take(top)
             .map(|mut metric| {
                 metric.known_absent_letter_hits =
-                    count_masked_letters(&self.guesses[metric.guess_index], absent_mask);
+                    count_masked_letters_bytes(&self.guess_bytes[metric.guess_index], absent_mask);
                 let mut row = self.suggestion_from_metric(metric);
                 row.value_kind = SuggestionValueKind::Terminal;
                 row
             })
             .collect::<Vec<_>>();
-        if should_use_final_turn_objective(context.observations.len()) {
-            suggestions.sort_by(compare_final_turn);
-        } else {
-            let success = self.terminal_two_turn_success(state, context, cancelled)?;
-            for row in &mut suggestions {
-                row.force_in_two = success[self.guess_index[&row.word]].1;
-            }
-            suggestions.sort_by(|left, right| {
-                compare_two_turn(
-                    left,
-                    right,
-                    success[self.guess_index[&left.word]].0,
-                    success[self.guess_index[&right.word]].0,
-                )
-            });
-        }
-        check_predictive_search_cancelled(cancelled)?;
-        batch.root_candidate_count = suggestions.len();
-        batch.execution.roots_considered = suggestions.len();
-        batch.execution.roots_evaluated = suggestions.len();
-        suggestions.truncate(top);
         batch.execution.selected_value_kind = suggestions.first().map(|row| row.value_kind);
         batch.execution.root_selection_optimal = !suggestions.is_empty();
         batch.suggestions = suggestions;
@@ -873,6 +927,291 @@ impl Solver {
             scores[guess_index] = (success, guaranteed);
         }
         Ok(scores)
+    }
+
+    fn expanded_pool_size_for_metrics(
+        &self,
+        metrics: &[GuessMetrics],
+        base_pool: usize,
+        split_first: bool,
+        allow_expansion: bool,
+        assessment: StateDangerAssessment,
+    ) -> usize {
+        let base = base_pool.max(1).min(metrics.len().max(1));
+        if metrics.is_empty() || !allow_expansion {
+            return base;
+        }
+        let kth = base.saturating_sub(1).min(metrics.len().saturating_sub(1));
+        let gap = if split_first {
+            (metrics[0].large_state_score - metrics[kth].large_state_score).abs()
+        } else {
+            (metrics[kth].proxy_cost - metrics[0].proxy_cost).abs()
+        };
+        let expanded = if gap < self.config.pool_tight_gap_threshold {
+            scaled_pool_size(base, self.config.pool_tight_expansion_multiplier)
+        } else if gap < self.config.pool_medium_gap_threshold {
+            scaled_pool_size(base, self.config.pool_medium_expansion_multiplier)
+        } else {
+            base
+        };
+        let expanded = if assessment.dangerous_lookahead || assessment.dangerous_exact {
+            expanded.saturating_add(self.config.danger_reply_pool_bonus)
+        } else {
+            expanded
+        };
+        expanded.min(metrics.len())
+    }
+
+    fn collect_exact_candidates_from_metrics(
+        &self,
+        state: &SolveState,
+        metrics: &[GuessMetrics],
+        non_surviving_limit: usize,
+    ) -> Vec<usize> {
+        let pool = non_surviving_limit.max(1);
+        let surviving_guess_indexes = state
+            .surviving
+            .iter()
+            .filter_map(|&answer_index| self.answer_to_guess[answer_index])
+            .collect::<rustc_hash::FxHashSet<_>>();
+        let extra_limit = non_surviving_limit + surviving_guess_indexes.len();
+        let mut candidate_indexes = Vec::with_capacity(extra_limit.min(metrics.len()));
+        let mut seen = rustc_hash::FxHashSet::default();
+        let mut push_candidate = |guess_index: usize| {
+            if seen.insert(guess_index) {
+                candidate_indexes.push(guess_index);
+            }
+        };
+
+        for metric in metrics.iter().take(fractional_pool_take(
+            pool,
+            self.config.exact_pool_primary_fraction,
+        )) {
+            push_candidate(metric.guess_index);
+        }
+
+        let mut scratch = metrics.iter().collect::<Vec<_>>();
+        let entropy_take = fractional_pool_take(pool, self.config.exact_pool_entropy_fraction);
+        partial_sort_prefix(&mut scratch, entropy_take, |left, right| {
+            right
+                .entropy
+                .total_cmp(&left.entropy)
+                .then_with(|| self.guesses[left.guess_index].cmp(&self.guesses[right.guess_index]))
+        });
+        for metric in scratch.iter().take(entropy_take) {
+            push_candidate(metric.guess_index);
+        }
+
+        let worst_take = fractional_pool_take(pool, self.config.exact_pool_worst_bucket_fraction);
+        partial_sort_prefix(&mut scratch, worst_take, |left, right| {
+            left.worst_non_green_bucket_size
+                .cmp(&right.worst_non_green_bucket_size)
+                .then_with(|| compare_metric_as_suggestion(left, right, &self.guesses, false))
+        });
+        for metric in scratch.iter().take(worst_take) {
+            push_candidate(metric.guess_index);
+        }
+
+        let mass_take = fractional_pool_take(pool, self.config.exact_pool_mass_reducer_fraction);
+        partial_sort_prefix(&mut scratch, mass_take, |left, right| {
+            left.largest_non_green_bucket_mass
+                .total_cmp(&right.largest_non_green_bucket_mass)
+                .then_with(|| compare_metric_as_suggestion(left, right, &self.guesses, false))
+        });
+        for metric in scratch.iter().take(mass_take) {
+            push_candidate(metric.guess_index);
+        }
+
+        let solve_take =
+            fractional_pool_take(pool, self.config.exact_pool_solve_probability_fraction);
+        partial_sort_prefix(&mut scratch, solve_take, |left, right| {
+            right
+                .solve_probability
+                .total_cmp(&left.solve_probability)
+                .then_with(|| self.guesses[left.guess_index].cmp(&self.guesses[right.guess_index]))
+        });
+        for metric in scratch.iter().take(solve_take) {
+            push_candidate(metric.guess_index);
+        }
+
+        let posterior_take = fractional_pool_take(pool, self.config.exact_pool_posterior_fraction);
+        let mut by_posterior = metrics
+            .iter()
+            .filter(|metric| metric.posterior_answer_probability > 0.0)
+            .collect::<Vec<_>>();
+        partial_sort_prefix(&mut by_posterior, posterior_take, |left, right| {
+            right
+                .posterior_answer_probability
+                .total_cmp(&left.posterior_answer_probability)
+                .then_with(|| self.guesses[left.guess_index].cmp(&self.guesses[right.guess_index]))
+        });
+        for metric in by_posterior.into_iter().take(posterior_take) {
+            push_candidate(metric.guess_index);
+        }
+
+        for metric in metrics
+            .iter()
+            .take(self.config.lookahead_root_force_in_two_scan.max(pool))
+            .filter(|metric| metric.force_in_two)
+        {
+            push_candidate(metric.guess_index);
+        }
+
+        for &answer_index in &state.surviving {
+            if let Some(guess_index) = self.answer_to_guess[answer_index] {
+                push_candidate(guess_index);
+            }
+        }
+
+        let stride = self.config.pool_diversity_stride.max(1);
+        let existing_non_surviving = candidate_indexes
+            .iter()
+            .filter(|guess_index| !surviving_guess_indexes.contains(guess_index))
+            .count();
+        if existing_non_surviving < non_surviving_limit {
+            let needed = non_surviving_limit - existing_non_surviving;
+            // Upper bound on how many strided slots we could ever consume before
+            // filling `non_surviving_limit`, accounting for possible duplicates.
+            let max_diversity_prefix = (needed + candidate_indexes.len())
+                .saturating_mul(stride)
+                .min(scratch.len());
+            partial_sort_prefix(&mut scratch, max_diversity_prefix, |left, right| {
+                left.worst_non_green_bucket_size
+                    .cmp(&right.worst_non_green_bucket_size)
+                    .then_with(|| {
+                        left.largest_non_green_bucket_mass
+                            .total_cmp(&right.largest_non_green_bucket_mass)
+                    })
+                    .then_with(|| compare_metric_as_suggestion(left, right, &self.guesses, false))
+            });
+            let mut added_non_surviving = 0usize;
+            for metric in scratch.iter().take(max_diversity_prefix).step_by(stride) {
+                if seen.insert(metric.guess_index) {
+                    candidate_indexes.push(metric.guess_index);
+                    if !surviving_guess_indexes.contains(&metric.guess_index) {
+                        added_non_surviving += 1;
+                        if added_non_surviving >= needed {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if candidate_indexes.len() > extra_limit {
+            let mut trimmed = Vec::with_capacity(extra_limit);
+            let mut extra_count = 0usize;
+            for guess_index in candidate_indexes {
+                if surviving_guess_indexes.contains(&guess_index) {
+                    trimmed.push(guess_index);
+                    continue;
+                }
+                if extra_count < non_surviving_limit {
+                    trimmed.push(guess_index);
+                    extra_count += 1;
+                }
+            }
+            return trimmed;
+        }
+
+        candidate_indexes
+    }
+
+    fn collect_lookahead_candidates_from_metrics(
+        &self,
+        metrics: &[GuessMetrics],
+        surviving_answers: usize,
+        expanded: bool,
+        base_pool: usize,
+    ) -> Vec<usize> {
+        let pool = base_pool.max(1)
+            + if expanded {
+                self.config.danger_reply_pool_bonus
+            } else {
+                0
+            };
+        let force_scan = self.force_in_two_scan_for_state(surviving_answers).max(1)
+            + if expanded {
+                self.config.danger_reply_pool_bonus
+            } else {
+                0
+            };
+        let stride = self.config.pool_diversity_stride.max(1);
+        let diversity_take = pool.div_ceil(stride);
+        let strided_prefix = stride.saturating_mul(diversity_take).min(metrics.len());
+        let mut candidates = Vec::with_capacity(pool + diversity_take * 4);
+        let mut seen = rustc_hash::FxHashSet::default();
+        let mut push_candidate = |guess_index: usize| {
+            if seen.insert(guess_index) {
+                candidates.push(guess_index);
+            }
+        };
+
+        for metric in metrics.iter().take(pool) {
+            push_candidate(metric.guess_index);
+        }
+        for metric in metrics
+            .iter()
+            .take(force_scan)
+            .filter(|metric| metric.force_in_two)
+        {
+            push_candidate(metric.guess_index);
+        }
+
+        let mut scratch = metrics.iter().collect::<Vec<_>>();
+        partial_sort_prefix(&mut scratch, strided_prefix, |left, right| {
+            right
+                .entropy
+                .total_cmp(&left.entropy)
+                .then_with(|| compare_metric_as_suggestion(left, right, &self.guesses, false))
+        });
+        for metric in scratch
+            .iter()
+            .take(strided_prefix)
+            .step_by(stride)
+            .take(diversity_take)
+        {
+            push_candidate(metric.guess_index);
+        }
+
+        partial_sort_prefix(&mut scratch, strided_prefix, |left, right| {
+            left.worst_non_green_bucket_size
+                .cmp(&right.worst_non_green_bucket_size)
+                .then_with(|| compare_metric_as_suggestion(left, right, &self.guesses, false))
+        });
+        for metric in scratch
+            .iter()
+            .take(strided_prefix)
+            .step_by(stride)
+            .take(diversity_take)
+        {
+            push_candidate(metric.guess_index);
+        }
+
+        partial_sort_prefix(&mut scratch, strided_prefix, |left, right| {
+            left.largest_non_green_bucket_mass
+                .total_cmp(&right.largest_non_green_bucket_mass)
+                .then_with(|| compare_metric_as_suggestion(left, right, &self.guesses, false))
+        });
+        for metric in scratch
+            .iter()
+            .take(strided_prefix)
+            .step_by(stride)
+            .take(diversity_take)
+        {
+            push_candidate(metric.guess_index);
+        }
+
+        for metric in metrics
+            .iter()
+            .skip(stride - 1)
+            .step_by(stride)
+            .take(diversity_take)
+        {
+            push_candidate(metric.guess_index);
+        }
+
+        candidates
     }
 
     pub(super) fn expanded_pool_size(
@@ -1249,9 +1588,15 @@ impl Solver {
             bail!("bounded lookahead found no progressing reply guess");
         }
         let split_first = subset.len() > self.config.large_state_split_threshold;
-        metrics.sort_by(|left, right| {
-            compare_guess_metrics_for_state(left, right, &self.guesses, split_first)
-        });
+        let max_reply_pool = self
+            .lookahead_reply_pool_for_state(subset.len())
+            .max(1)
+            .saturating_add(self.config.danger_reply_pool_bonus);
+        partial_sort_prefix(
+            &mut metrics,
+            max_reply_pool.max(self.config.danger_candidate_window),
+            |left, right| compare_guess_metrics_for_state(left, right, &self.guesses, split_first),
+        );
         let (total_weight, _) = validated_subset_mass(subset, weights)?;
         let assessment = self.assess_subset_danger(subset, weights, total_weight, &metrics);
         let reply_pool = self.lookahead_reply_pool_for_state(subset.len()).max(1)
@@ -1260,16 +1605,16 @@ impl Solver {
             } else {
                 0
             };
-        let mut reply_candidates = Vec::new();
-        let mut seen = HashSet::new();
+        let mut reply_candidates = Vec::with_capacity(reply_pool * 3);
+        let mut seen = rustc_hash::FxHashSet::default();
         for metric in metrics.iter().take(reply_pool) {
             check_predictive_search_cancelled(cancelled)?;
             if seen.insert(metric.guess_index) {
                 reply_candidates.push(*metric);
             }
         }
-        let mut by_worst_bucket = metrics.iter().collect::<Vec<_>>();
-        by_worst_bucket.sort_by(|left, right| {
+        let mut by_worst_bucket = metrics.to_vec();
+        partial_sort_prefix(&mut by_worst_bucket, reply_pool, |left, right| {
             left.worst_non_green_bucket_size
                 .cmp(&right.worst_non_green_bucket_size)
                 .then_with(|| compare_guess_metrics(left, right, &self.guesses))
@@ -1277,11 +1622,11 @@ impl Solver {
         for metric in by_worst_bucket.into_iter().take(reply_pool) {
             check_predictive_search_cancelled(cancelled)?;
             if seen.insert(metric.guess_index) {
-                reply_candidates.push(*metric);
+                reply_candidates.push(metric);
             }
         }
-        let mut by_mass_reducer = metrics.iter().collect::<Vec<_>>();
-        by_mass_reducer.sort_by(|left, right| {
+        let mut by_mass_reducer = metrics;
+        partial_sort_prefix(&mut by_mass_reducer, reply_pool, |left, right| {
             left.largest_non_green_bucket_mass
                 .total_cmp(&right.largest_non_green_bucket_mass)
                 .then_with(|| compare_guess_metrics(left, right, &self.guesses))
@@ -1289,7 +1634,7 @@ impl Solver {
         for metric in by_mass_reducer.into_iter().take(reply_pool) {
             check_predictive_search_cancelled(cancelled)?;
             if seen.insert(metric.guess_index) {
-                reply_candidates.push(*metric);
+                reply_candidates.push(metric);
             }
         }
         let mut best_reply = f64::INFINITY;
@@ -1510,7 +1855,7 @@ impl Solver {
             } else {
                 (subset[1], w0)
             };
-            if self.guess_index.contains_key(&self.answers[heaviest].word) {
+            if self.answer_to_guess[heaviest].is_some() {
                 return Ok(if other_weight > 0.0 {
                     1.0 + (other_weight / total_weight)
                 } else {
@@ -1549,8 +1894,7 @@ impl Solver {
                     if weight <= 0.0 {
                         continue;
                     }
-                    let Some(&guess_index) = self.guess_index.get(&self.answers[answer_index].word)
-                    else {
+                    let Some(guess_index) = self.answer_to_guess[answer_index] else {
                         continue;
                     };
                     if answer_guess_len < EXACT_SUBSET_INLINE_CAPACITY {
@@ -1801,27 +2145,35 @@ impl Solver {
         let mut metrics =
             self.score_guess_metrics_for_subset_controlled(subset, weights, cancelled)?;
         let split_first = subset.len() > self.config.large_state_split_threshold;
-        metrics.sort_by(|left, right| {
+        partial_sort_prefix(&mut metrics, count, |left, right| {
             compare_guess_metrics_for_state(left, right, &self.guesses, split_first)
         });
         let surviving_guess_indexes = subset
             .iter()
-            .filter_map(|answer_index| self.guess_index.get(&self.answers[*answer_index].word))
-            .copied()
-            .collect::<HashSet<_>>();
-        let mut selected = Vec::new();
-        let mut seen = HashSet::new();
+            .filter_map(|&answer_index| self.answer_to_guess[answer_index])
+            .collect::<rustc_hash::FxHashSet<_>>();
+        let mut selected = Vec::with_capacity(count + surviving_guess_indexes.len());
+        let mut seen = rustc_hash::FxHashSet::default();
         for metric in metrics.iter().take(count) {
             check_predictive_search_cancelled(cancelled)?;
             if seen.insert(metric.guess_index) {
                 selected.push(metric.guess_index);
             }
         }
-        for metric in metrics.into_iter().skip(count) {
+        let mut extra_surviving = metrics
+            .into_iter()
+            .skip(count)
+            .filter(|metric| {
+                surviving_guess_indexes.contains(&metric.guess_index)
+                    && !seen.contains(&metric.guess_index)
+            })
+            .collect::<Vec<_>>();
+        extra_surviving.sort_by(|left, right| {
+            compare_guess_metrics_for_state(left, right, &self.guesses, split_first)
+        });
+        for metric in extra_surviving {
             check_predictive_search_cancelled(cancelled)?;
-            if surviving_guess_indexes.contains(&metric.guess_index)
-                && seen.insert(metric.guess_index)
-            {
+            if seen.insert(metric.guess_index) {
                 selected.push(metric.guess_index);
             }
         }

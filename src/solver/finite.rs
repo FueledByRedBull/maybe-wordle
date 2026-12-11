@@ -1,9 +1,7 @@
-use std::{
-    collections::HashMap,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::*;
 
@@ -68,9 +66,42 @@ pub struct FiniteSearchResult {
     pub proposal_sampled: bool,
 }
 
+const FINITE_INLINE_KEY_CAPACITY: usize = 16;
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+enum CompactIndexList {
+    Inline {
+        len: u8,
+        ids: [u16; FINITE_INLINE_KEY_CAPACITY],
+    },
+    Heap(Box<[u16]>),
+}
+
+impl CompactIndexList {
+    fn from_slice(indices: &[usize]) -> Self {
+        if indices.len() <= FINITE_INLINE_KEY_CAPACITY {
+            let mut ids = [0u16; FINITE_INLINE_KEY_CAPACITY];
+            for (slot, &value) in ids.iter_mut().zip(indices.iter()) {
+                *slot = u16::try_from(value).expect("finite subset index exceeds u16");
+            }
+            return Self::Inline {
+                len: indices.len() as u8,
+                ids,
+            };
+        }
+        Self::Heap(
+            indices
+                .iter()
+                .map(|&value| u16::try_from(value).expect("finite subset index exceeds u16"))
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+        )
+    }
+}
+
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct FiniteNodeKey {
-    subset: Vec<usize>,
+    subset: CompactIndexList,
     dynamic_belief: Option<FiniteDynamicKey>,
     observations: Vec<(String, u8)>,
     remaining_turns: u8,
@@ -80,7 +111,7 @@ struct FiniteNodeKey {
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct FiniteDynamicKey {
     active_weight_bits: Vec<u64>,
-    fallback_surviving: Vec<usize>,
+    fallback_surviving: CompactIndexList,
     condition_only: bool,
     fallback_active: bool,
     recovery_mode_used: Option<u8>,
@@ -135,6 +166,15 @@ struct FiniteDynamicBelief {
     condition_only: bool,
     fallback_active: bool,
     recovery_mode_used: Option<RecoveryMode>,
+}
+
+#[inline]
+fn finite_node_weight_at(weights: &[f64], node: &FiniteNode, position: usize) -> f64 {
+    if let Some(belief) = &node.dynamic_belief {
+        belief.weights[position]
+    } else {
+        weights[node.subset[position]]
+    }
 }
 
 fn finite_node_weight(weights: &[f64], node: &FiniteNode, answer_index: usize) -> f64 {
@@ -277,8 +317,8 @@ struct FiniteSearchRunner<'a> {
     hard_mode: bool,
     control: FiniteSearchControl<'a>,
     partition: FinitePartitionScratch,
-    exact_memo: HashMap<FiniteNodeKey, CachedFiniteValue>,
-    baseline_memo: HashMap<FiniteNodeKey, CachedFiniteValue>,
+    exact_memo: FxHashMap<FiniteNodeKey, CachedFiniteValue>,
+    baseline_memo: FxHashMap<FiniteNodeKey, CachedFiniteValue>,
     cache_hits: usize,
     proposal_sampled: bool,
 }
@@ -311,8 +351,8 @@ impl<'a> FiniteSearchRunner<'a> {
             hard_mode,
             control: FiniteSearchControl::new(options, cancelled),
             partition: FinitePartitionScratch::new(),
-            exact_memo: HashMap::new(),
-            baseline_memo: HashMap::new(),
+            exact_memo: FxHashMap::default(),
+            baseline_memo: FxHashMap::default(),
             cache_hits: 0,
             proposal_sampled: false,
         }
@@ -329,7 +369,7 @@ impl<'a> FiniteSearchRunner<'a> {
                 .iter()
                 .map(|weight| weight.to_bits())
                 .collect(),
-            fallback_surviving: belief.fallback_surviving.clone(),
+            fallback_surviving: CompactIndexList::from_slice(&belief.fallback_surviving),
             condition_only: belief.condition_only,
             fallback_active: belief.fallback_active,
             recovery_mode_used: belief.recovery_mode_used.map(recovery_mode_code),
@@ -338,7 +378,7 @@ impl<'a> FiniteSearchRunner<'a> {
 
     fn node_key(&self, node: &FiniteNode, remaining_turns: u8) -> FiniteNodeKey {
         FiniteNodeKey {
-            subset: node.subset.clone(),
+            subset: CompactIndexList::from_slice(&node.subset),
             dynamic_belief: self.dynamic_key(node),
             observations: if self.hard_mode {
                 node.observations.clone()
@@ -359,30 +399,40 @@ impl<'a> FiniteSearchRunner<'a> {
     }
 
     fn quick_legal_candidate(&self, node: &FiniteNode) -> Option<usize> {
-        let mut answers = node.subset.clone();
+        let constraints = self
+            .hard_mode
+            .then(|| build_hard_mode_constraints(&node.observations));
+        let mut answers = (0..node.subset.len())
+            .map(|pos| {
+                (
+                    node.subset[pos],
+                    finite_node_weight_at(self.weights, node, pos),
+                )
+            })
+            .collect::<Vec<_>>();
         answers.sort_by(|left, right| {
-            self.weight_for_index(node, *right)
-                .total_cmp(&self.weight_for_index(node, *left))
-                .then_with(|| {
-                    self.solver.answers[*left]
-                        .word
-                        .cmp(&self.solver.answers[*right].word)
-                })
+            right.1.total_cmp(&left.1).then_with(|| {
+                self.solver.answers[left.0]
+                    .word
+                    .cmp(&self.solver.answers[right.0].word)
+            })
         });
-        for answer_index in &answers {
-            let Some(guess_index) = self
-                .solver
-                .guess_index
-                .get(&self.solver.answers[*answer_index].word)
-                .copied()
-            else {
+        for (answer_index, _) in &answers {
+            let Some(guess_index) = self.solver.answer_to_guess[*answer_index] else {
                 continue;
             };
-            if self.legal_guess(node, guess_index) {
+            if constraints
+                .as_ref()
+                .is_none_or(|rules| rules.allows(&self.solver.guesses[guess_index]))
+            {
                 return Some(guess_index);
             }
         }
-        (0..self.solver.guesses.len()).find(|guess_index| self.legal_guess(node, *guess_index))
+        (0..self.solver.guesses.len()).find(|&guess_index| {
+            constraints
+                .as_ref()
+                .is_none_or(|rules| rules.allows(&self.solver.guesses[guess_index]))
+        })
     }
 
     fn all_legal_guesses(&mut self, node: &FiniteNode) -> Vec<usize> {
@@ -606,10 +656,25 @@ impl<'a> FiniteSearchRunner<'a> {
     }
 
     fn total_weight(&self, node: &FiniteNode) -> Result<f64> {
-        self.subset_weight(node, &node.subset)
+        let mut total = 0.0;
+        for pos in 0..node.subset.len() {
+            let weight = finite_node_weight_at(self.weights, node, pos);
+            if !weight.is_finite() || weight < 0.0 {
+                bail!("finite-horizon weights must be finite and non-negative");
+            }
+            total += weight;
+        }
+        if !total.is_finite() || total <= 0.0 {
+            bail!("finite-horizon search requires positive answer mass");
+        }
+        Ok(total)
     }
 
     fn subset_weight(&self, node: &FiniteNode, subset: &[usize]) -> Result<f64> {
+        if std::ptr::eq(subset.as_ptr(), node.subset.as_ptr()) && subset.len() == node.subset.len()
+        {
+            return self.total_weight(node);
+        }
         let mut total = 0.0;
         for answer_index in subset {
             let weight = self.weight_for_index(node, *answer_index);
@@ -634,12 +699,12 @@ impl<'a> FiniteSearchRunner<'a> {
         let weights = self.weights;
         let frame = self.partition.frame_mut(depth);
         let mut signature = capture_signature.then(|| Vec::with_capacity(node.subset.len()));
-        for answer_index in &node.subset {
+        for (pos, &answer_index) in node.subset.iter().enumerate() {
             if !self.control.poll(false) {
                 return Ok(None);
             }
-            let weight = finite_node_weight(weights, node, *answer_index);
-            let pattern = self.solver.answer_pattern(guess_index, *answer_index) as usize;
+            let weight = finite_node_weight_at(weights, node, pos);
+            let pattern = self.solver.answer_pattern(guess_index, answer_index) as usize;
             if let Some(signature) = &mut signature {
                 signature.push(pattern as u8);
             }
@@ -647,7 +712,7 @@ impl<'a> FiniteSearchRunner<'a> {
                 frame.touched_patterns.push(pattern as u8);
             }
             frame.masses[pattern] += weight;
-            frame.child_subsets[pattern].push(*answer_index);
+            frame.child_subsets[pattern].push(answer_index);
         }
         Ok(Some(FinitePartition {
             patterns: frame.touched_patterns.clone(),
@@ -664,9 +729,11 @@ impl<'a> FiniteSearchRunner<'a> {
         reserve_incumbent: bool,
     ) -> Option<ProposalMetric> {
         let weights = self.weights;
+        let aligned = std::ptr::eq(subset.as_ptr(), node.subset.as_ptr())
+            && subset.len() == node.subset.len();
         let scratch = &mut self.proposal_scratch;
         scratch.reset();
-        for answer_index in subset {
+        for (pos, &answer_index) in subset.iter().enumerate() {
             if !(if reserve_incumbent {
                 self.control.poll_proposal(false)
             } else {
@@ -677,11 +744,15 @@ impl<'a> FiniteSearchRunner<'a> {
                 }
                 return None;
             }
-            let pattern = self.solver.answer_pattern(guess_index, *answer_index) as usize;
+            let pattern = self.solver.answer_pattern(guess_index, answer_index) as usize;
             if scratch.counts[pattern] == 0 {
                 scratch.touched_patterns.push(pattern as u8);
             }
-            let weight = finite_node_weight(weights, node, *answer_index);
+            let weight = if aligned {
+                finite_node_weight_at(weights, node, pos)
+            } else {
+                finite_node_weight(weights, node, answer_index)
+            };
             scratch.counts[pattern] += 1;
             scratch.masses[pattern] += weight;
             scratch.largest_weights[pattern] = scratch.largest_weights[pattern].max(weight);
@@ -738,21 +809,28 @@ impl<'a> FiniteSearchRunner<'a> {
         // Unique-letter Bernoulli variance only schedules proposal work;
         // full partition scores and rollout values still choose the move.
         let mut letter_masses = [0.0_f64; 26];
-        for answer_index in subset {
+        let aligned = std::ptr::eq(subset.as_ptr(), node.subset.as_ptr())
+            && subset.len() == node.subset.len();
+        for (pos, &answer_index) in subset.iter().enumerate() {
             if !self.control.poll_proposal(false) {
                 if self.control.reason.is_none() {
                     self.proposal_sampled = true;
                 }
                 return Vec::new();
             }
+            let weight = if aligned {
+                finite_node_weight_at(self.weights, node, pos)
+            } else {
+                self.weight_for_index(node, answer_index)
+            };
             let mut seen = 0_u32;
-            for byte in self.solver.answers[*answer_index].word.bytes() {
+            for &byte in &self.solver.answer_bytes[answer_index] {
                 debug_assert!(byte.is_ascii_lowercase());
                 let letter = usize::from(byte - b'a');
                 let bit = 1_u32 << letter;
                 if seen & bit == 0 {
                     seen |= bit;
-                    letter_masses[letter] += self.weight_for_index(node, *answer_index);
+                    letter_masses[letter] += weight;
                 }
             }
         }
@@ -761,6 +839,9 @@ impl<'a> FiniteSearchRunner<'a> {
             let probability = (mass / total_weight).clamp(0.0, 1.0);
             probability * (1.0 - probability)
         });
+        let constraints = self
+            .hard_mode
+            .then(|| build_hard_mode_constraints(&node.observations));
         let mut ordered = Vec::new();
         for guess_index in 0..self.solver.guesses.len() {
             if !self.control.poll_proposal(false) {
@@ -769,12 +850,15 @@ impl<'a> FiniteSearchRunner<'a> {
                 }
                 return Vec::new();
             }
-            if !self.legal_guess(node, guess_index) {
+            if !constraints
+                .as_ref()
+                .is_none_or(|rules| rules.allows(&self.solver.guesses[guess_index]))
+            {
                 continue;
             }
             let mut seen = 0_u32;
             let mut information = 0.0_f64;
-            for byte in self.solver.guesses[guess_index].bytes() {
+            for &byte in &self.solver.guess_bytes[guess_index] {
                 debug_assert!(byte.is_ascii_lowercase());
                 let letter = usize::from(byte - b'a');
                 let bit = 1_u32 << letter;
@@ -862,20 +946,23 @@ impl<'a> FiniteSearchRunner<'a> {
         // rollout or by a fresh request. Root proposal anchors violate that
         // contract. Rescore the highest-mass legal answers at every node;
         // unrestricted probe guesses remain available to root improvement.
+        let constraints = self
+            .hard_mode
+            .then(|| build_hard_mode_constraints(&node.observations));
         let mut survivor_answers = node
             .subset
             .iter()
-            .filter_map(|answer_index| {
-                let guess_index = self
-                    .solver
-                    .guess_index
-                    .get(&self.solver.answers[*answer_index].word)
-                    .copied()?;
-                self.legal_guess(node, guess_index).then_some((
-                    guess_index,
-                    self.weight_for_index(node, *answer_index),
-                    self.solver.answers[*answer_index].word.as_str(),
-                ))
+            .enumerate()
+            .filter_map(|(pos, &answer_index)| {
+                let guess_index = self.solver.answer_to_guess[answer_index]?;
+                constraints
+                    .as_ref()
+                    .is_none_or(|rules| rules.allows(&self.solver.guesses[guess_index]))
+                    .then_some((
+                        guess_index,
+                        finite_node_weight_at(self.weights, node, pos),
+                        self.solver.answers[answer_index].word.as_str(),
+                    ))
             })
             .collect::<Vec<_>>();
         survivor_answers
@@ -923,7 +1010,10 @@ impl<'a> FiniteSearchRunner<'a> {
             if !self.control.poll(false) {
                 return Ok(None);
             }
-            if self.legal_guess(node, guess_index) {
+            if constraints
+                .as_ref()
+                .is_none_or(|rules| rules.allows(&self.solver.guesses[guess_index]))
+            {
                 return Ok(Some(guess_index));
             }
         }
@@ -931,26 +1021,27 @@ impl<'a> FiniteSearchRunner<'a> {
     }
 
     fn max_mass_legal_guess(&mut self, node: &FiniteNode) -> Result<Option<usize>> {
+        let constraints = self
+            .hard_mode
+            .then(|| build_hard_mode_constraints(&node.observations));
         let mut best = None;
-        for answer_index in &node.subset {
+        for (pos, &answer_index) in node.subset.iter().enumerate() {
             if !self.control.poll(false) {
                 return Ok(None);
             }
-            let Some(guess_index) = self
-                .solver
-                .guess_index
-                .get(&self.solver.answers[*answer_index].word)
-                .copied()
-            else {
+            let Some(guess_index) = self.solver.answer_to_guess[answer_index] else {
                 continue;
             };
-            if !self.legal_guess(node, guess_index) {
+            if !constraints
+                .as_ref()
+                .is_none_or(|rules| rules.allows(&self.solver.guesses[guess_index]))
+            {
                 continue;
             }
             let candidate = (
                 guess_index,
-                self.weight_for_index(node, *answer_index),
-                self.solver.answers[*answer_index].word.as_str(),
+                finite_node_weight_at(self.weights, node, pos),
+                self.solver.answers[answer_index].word.as_str(),
             );
             if best.is_none_or(|incumbent: (usize, f64, &str)| {
                 candidate.1 > incumbent.1
@@ -1012,23 +1103,25 @@ impl<'a> FiniteSearchRunner<'a> {
 
     fn direct_one_turn(&mut self, node: &FiniteNode) -> Result<Option<CachedFiniteValue>> {
         let total_weight = self.total_weight(node)?;
+        let constraints = self
+            .hard_mode
+            .then(|| build_hard_mode_constraints(&node.observations));
         let mut best_green_mass = 0.0_f64;
         let mut legal_answer_count = 0usize;
-        for answer_index in &node.subset {
+        for (pos, &answer_index) in node.subset.iter().enumerate() {
             if !self.control.poll(false) {
                 return Ok(None);
             }
-            let Some(guess_index) = self
-                .solver
-                .guess_index
-                .get(&self.solver.answers[*answer_index].word)
-                .copied()
-            else {
+            let Some(guess_index) = self.solver.answer_to_guess[answer_index] else {
                 continue;
             };
-            if self.legal_guess(node, guess_index) {
+            if constraints
+                .as_ref()
+                .is_none_or(|rules| rules.allows(&self.solver.guesses[guess_index]))
+            {
                 legal_answer_count += 1;
-                best_green_mass = best_green_mass.max(self.weight_for_index(node, *answer_index));
+                best_green_mass =
+                    best_green_mass.max(finite_node_weight_at(self.weights, node, pos));
             }
         }
         if legal_answer_count == 0 {
@@ -1038,9 +1131,11 @@ impl<'a> FiniteSearchRunner<'a> {
             return Ok(Some(CachedFiniteValue {
                 value: FiniteValue {
                     failure_probability: 1.0,
-                    expected_attempts: if !(0..self.solver.guesses.len())
-                        .any(|guess| self.legal_guess(node, guess))
-                    {
+                    expected_attempts: if !(0..self.solver.guesses.len()).any(|guess| {
+                        constraints
+                            .as_ref()
+                            .is_none_or(|rules| rules.allows(&self.solver.guesses[guess]))
+                    }) {
                         0.0
                     } else {
                         1.0
@@ -1311,11 +1406,9 @@ impl<'a> FiniteSearchRunner<'a> {
                     .dynamic_belief
                     .as_ref()
                     .is_none_or(|belief| belief.fallback_surviving.is_empty()))
-            && node.subset.iter().all(|index| {
-                self.solver
-                    .guess_index
-                    .get(&self.solver.answers[*index].word)
-                    .is_some_and(|guess| self.legal_guess(node, *guess))
+            && node.subset.iter().all(|&index| {
+                self.solver.answer_to_guess[index]
+                    .is_some_and(|guess| self.legal_guess(node, guess))
             })
         {
             let result = self.direct_one_turn(node)?.map(|mut result| {
@@ -1347,25 +1440,26 @@ impl<'a> FiniteSearchRunner<'a> {
         }
         let quick = self.quick_legal_candidate(node);
         if let Some(quick) = quick {
-            legal_guesses.retain(|guess| *guess != quick);
-            legal_guesses.insert(0, quick);
+            if let Some(pos) = legal_guesses.iter().position(|&guess| guess == quick) {
+                legal_guesses[..=pos].rotate_right(1);
+            } else {
+                legal_guesses.insert(0, quick);
+            }
         }
         // For h >= 2, any zero-failure policy needs at least a second
         // attempt unless its first guess solves. At most p_max solves now.
         // Attaining (0, 2-p_max) proves the best value; no other action can
         // improve it. Do not use this attempts bound at h == 1.
         let total_weight = self.total_weight(node)?;
-        let p_max = node
-            .subset
-            .iter()
-            .map(|index| self.weight_for_index(node, *index) / total_weight)
+        let p_max = (0..node.subset.len())
+            .map(|pos| finite_node_weight_at(self.weights, node, pos) / total_weight)
             .fold(0.0_f64, f64::max);
         let lower_bound = FiniteValue {
             failure_probability: 0.0,
             expected_attempts: 2.0 - p_max,
         };
         let mut best = None;
-        let mut equivalent_partitions = HashSet::new();
+        let mut equivalent_partitions = FxHashSet::default();
         for guess_index in legal_guesses {
             if !self.control.poll(false) {
                 return Ok(best.map(Self::downgrade_to_upper_bound));
@@ -1552,21 +1646,22 @@ impl<'a> FiniteSearchRunner<'a> {
         roots: &[usize],
     ) -> Result<Vec<FiniteSearchCandidate>> {
         let total_weight = self.total_weight(node)?;
+        let constraints = self
+            .hard_mode
+            .then(|| build_hard_mode_constraints(&node.observations));
         let mut green_mass_by_guess = vec![0.0_f64; self.solver.guesses.len()];
-        for answer_index in &node.subset {
+        for (pos, &answer_index) in node.subset.iter().enumerate() {
             if !self.control.poll(false) {
                 return Ok(Vec::new());
             }
-            let Some(guess_index) = self
-                .solver
-                .guess_index
-                .get(&self.solver.answers[*answer_index].word)
-                .copied()
-            else {
+            let Some(guess_index) = self.solver.answer_to_guess[answer_index] else {
                 continue;
             };
-            if self.legal_guess(node, guess_index) {
-                green_mass_by_guess[guess_index] += self.weight_for_index(node, *answer_index);
+            if constraints
+                .as_ref()
+                .is_none_or(|rules| rules.allows(&self.solver.guesses[guess_index]))
+            {
+                green_mass_by_guess[guess_index] += finite_node_weight_at(self.weights, node, pos);
             }
         }
         let mut candidates = Vec::with_capacity(roots.len());
@@ -1574,7 +1669,10 @@ impl<'a> FiniteSearchRunner<'a> {
             if !self.control.poll(false) {
                 return Ok(Vec::new());
             }
-            if !self.legal_guess(node, guess_index) {
+            if !constraints
+                .as_ref()
+                .is_none_or(|rules| rules.allows(&self.solver.guesses[guess_index]))
+            {
                 continue;
             }
             let green_probability = green_mass_by_guess[guess_index] / total_weight;
@@ -1900,7 +1998,7 @@ impl Solver {
             .then_with(|| quality_order(left.quality).cmp(&quality_order(right.quality)))
             .then_with(|| self.guesses[left.guess_index].cmp(&self.guesses[right.guess_index]))
         });
-        let mut seen = HashSet::new();
+        let mut seen = FxHashSet::default();
         candidates.retain(|candidate| seen.insert(candidate.guess_index));
 
         Ok(FiniteSearchResult {
@@ -1978,18 +2076,18 @@ mod tests {
             config: PriorConfig::default(),
             mode: WeightMode::Uniform,
             variant: ModelVariant::SeedPlusHistory,
-            data: std::sync::Arc::new(crate::solver::SolverData {
-                guesses: guesses.clone(),
+            data: std::sync::Arc::new(crate::solver::SolverData::new(
+                guesses.clone(),
                 answers,
-                primary_answer_count: words.len(),
-                history_dates: Vec::new(),
+                words.len(),
+                Vec::new(),
                 pattern_table,
-                guess_index: guesses
+                guesses
                     .iter()
                     .enumerate()
                     .map(|(index, word)| (word.clone(), index))
                     .collect::<HashMap<_, _>>(),
-            }),
+            )),
             artifact_dir: root.join("predictive"),
             session_opener_cache: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
             session_reply_cache: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
